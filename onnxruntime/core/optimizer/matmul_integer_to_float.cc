@@ -114,7 +114,8 @@ MatMulIntegerToFloatFusion will fuse subgraph like below into MatMulIntegerToFlo
 Status MatMulIntegerToFloatFusion::ApplyImpl(Graph& graph, bool& modified, int graph_level, const logging::Logger& logger) const {
   GraphViewer graph_viewer(graph);
   const auto& node_topology_list = graph_viewer.GetNodesInTopologicalOrder();
-  InlinedVector<std::reference_wrapper<Node>> nodes_to_remove;
+  InlinedVector<NodeIndex> nodes_to_remove;
+  InlinedHashSet<NodeIndex> node_indices_to_remove;
 
   for (auto node_index : node_topology_list) {
     auto* node_ptr = graph.GetNode(node_index);
@@ -150,6 +151,13 @@ Status MatMulIntegerToFloatFusion::ApplyImpl(Graph& graph, bool& modified, int g
     Node& matmulinteger_node = *graph.GetNode(p_matmulinteger_node->Index());
     Node& mul_node_right = *graph.GetNode(p_mul_node_right->Index());
 
+    if (node_indices_to_remove.contains(matmulinteger_node.Index()) ||
+        node_indices_to_remove.contains(cast_node.Index()) ||
+        node_indices_to_remove.contains(mul_node_right.Index()) ||
+        node_indices_to_remove.contains(mul_node.Index())) {
+      continue;
+    }
+
     // Check Nodes' Edges count and Nodes' outputs are not in Graph output
     if (!optimizer_utils::CheckOutputEdges(graph, cast_node, 1) ||
         !optimizer_utils::CheckOutputEdges(graph, matmulinteger_node, 1) ||
@@ -170,13 +178,18 @@ Status MatMulIntegerToFloatFusion::ApplyImpl(Graph& graph, bool& modified, int g
 
     // Find bias node
     Node* p_add_node = nullptr;
+    int idx = 0;
     if (optimizer_utils::CheckOutputEdges(graph, mul_node, 1)) {
       const Node* tmp_add_node = graph_utils::FirstChildByType(mul_node, "Add");
       if (nullptr != tmp_add_node) {
-        const NodeArg& tmp_add_node_B = *(tmp_add_node->InputDefs()[1]);
-        if (graph_utils::IsConstantInitializer(graph, tmp_add_node_B.Name(), true) &&
-            CheckBiasShape(tmp_add_node_B.Shape())) {
-          p_add_node = graph.GetNode(tmp_add_node->Index());
+        // check both "inputs" to find bias, caters for edge case where bias index in InputDefs is not what is expected
+        for (idx = 0; idx < 2; ++idx) {
+          const NodeArg& candidate = *(tmp_add_node->InputDefs()[idx]);
+          if (graph_utils::IsConstantInitializer(graph, candidate.Name(), true) &&
+              CheckBiasShape(candidate.Shape())) {
+            p_add_node = graph.GetNode(tmp_add_node->Index());
+            break;
+          }
         }
       }
     }
@@ -203,7 +216,7 @@ Status MatMulIntegerToFloatFusion::ApplyImpl(Graph& graph, bool& modified, int g
     }
 
     if (p_add_node != nullptr) {
-      input_defs.push_back(p_add_node->MutableInputDefs()[1]);
+      input_defs.push_back(p_add_node->MutableInputDefs()[idx]);
     }
 
     std::string op_type = "MatMulIntegerToFloat";
@@ -217,20 +230,23 @@ Status MatMulIntegerToFloatFusion::ApplyImpl(Graph& graph, bool& modified, int g
     // Assign provider to this new node. Provider should be same as the provider for old node.
     fused_node.SetExecutionProviderType(mul_node.GetExecutionProviderType());
 
-    nodes_to_remove.push_back(matmulinteger_node);
-    nodes_to_remove.push_back(cast_node);
-    nodes_to_remove.push_back(mul_node_right);
-    nodes_to_remove.push_back(mul_node);
+    for (Node* node : {&matmulinteger_node, &cast_node, &mul_node_right, &mul_node}) {
+      nodes_to_remove.push_back(node->Index());
+      node_indices_to_remove.insert(node->Index());
+    }
     if (p_add_node != nullptr) {
-      nodes_to_remove.push_back(*p_add_node);
+      nodes_to_remove.push_back(p_add_node->Index());
+      node_indices_to_remove.insert(p_add_node->Index());
     }
   }
 
   modified = modified || !nodes_to_remove.empty();
 
-  for (const auto& node : nodes_to_remove) {
-    graph_utils::RemoveNodeOutputEdges(graph, node);
-    graph.RemoveNode(node.get().Index());
+  for (const auto node_index : nodes_to_remove) {
+    Node* node = graph.GetNode(node_index);
+    ORT_ENFORCE(node != nullptr, "Node scheduled for removal was already removed.");
+    graph_utils::RemoveNodeOutputEdges(graph, *node);
+    graph.RemoveNode(node_index);
   }
 
   return Status::OK();

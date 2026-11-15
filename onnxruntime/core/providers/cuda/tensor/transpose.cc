@@ -19,10 +19,37 @@ ONNX_OPERATOR_VERSIONED_KERNEL_EX(
         .TypeConstraint("T", DataTypeImpl::AllFixedSizeTensorTypes()),
     Transpose);
 
+ONNX_OPERATOR_VERSIONED_KERNEL_EX(
+    Transpose,
+    kOnnxDomain,
+    13, 20,
+    kCudaExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T", DataTypeImpl::AllFixedSizeTensorTypes()),
+    Transpose);
+
+ONNX_OPERATOR_VERSIONED_KERNEL_EX(
+    Transpose,
+    kOnnxDomain,
+    21, 22,
+    kCudaExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T", DataTypeImpl::AllFixedSizeTensorTypes()),
+    Transpose);
+
+ONNX_OPERATOR_VERSIONED_KERNEL_EX(
+    Transpose,
+    kOnnxDomain,
+    23, 24,
+    kCudaExecutionProvider,
+    (*KernelDefBuilder::Create())
+        .TypeConstraint("T", DataTypeImpl::AllFixedSizeTensorTypes()),
+    Transpose);
+
 ONNX_OPERATOR_KERNEL_EX(
     Transpose,
     kOnnxDomain,
-    13,
+    25,
     kCudaExecutionProvider,
     (*KernelDefBuilder::Create())
         .TypeConstraint("T", DataTypeImpl::AllFixedSizeTensorTypes()),
@@ -81,9 +108,11 @@ Status Transpose::DoTranspose(const Transpose& transpose_kernel,
                               onnxruntime::Stream* ort_stream,
                               const gsl::span<const size_t>& permutations, const Tensor& input, Tensor& output) {
   cudaStream_t cuda_stream = ort_stream ? static_cast<cudaStream_t>(ort_stream->GetHandle()) : nullptr;
+  const cublasHandle_t cublas_handle =
+      ort_stream ? transpose_kernel.GetCublasHandle(ort_stream) : transpose_kernel.DefaultCublasHandle();
   return Transpose::DoTranspose(transpose_kernel.GetDeviceProp(),
                                 cuda_stream,
-                                CudaKernel::GetCublasHandle(static_cast<CudaStream*>(ort_stream)),
+                                cublas_handle,
                                 permutations,
                                 input, output);
 }
@@ -209,6 +238,17 @@ Status Transpose::DoTranspose(const cudaDeviceProp& prop,
 
   // Transpose021 has a specialized Transpose3DImpl kernel
   dim3 grid_size, block_size;
+  // A [1, m, n] -> [1, n, m] transpose collapses to a rank-2 problem above (leading unit dims are dropped), which would fall
+  // through to the generic strided kernel for the element types without a cuBLAS path (bfloat16). Run it as a batch-1 3D transpose.
+  if (new_rank == 2 && new_permutations[0] == 1 && new_permutations[1] == 0) {
+    TensorShapeVector dims3{1, new_input_dims[0], new_input_dims[1]};
+    InlinedVector<size_t> perm3{0, 2, 1};
+    if (CanDoTranspose3D(prop, 3, dims3, perm3, grid_size, block_size)) {
+      TensorPitches pitches3(dims3);
+      return Transpose3DImpl(stream, element_size, ToConstSpan(dims3), ToConstSpan(pitches3), input.DataRaw(),
+                             output.MutableDataRaw(), output.Shape().Size(), grid_size, block_size);
+    }
+  }
   if (CanDoTranspose3D(prop, static_cast<size_t>(new_rank), new_input_dims, new_permutations, grid_size, block_size)) {
     TensorPitches new_input_strides(new_input_dims);
     return Transpose3DImpl(stream, element_size, ToConstSpan(new_input_dims), ToConstSpan(new_input_strides),

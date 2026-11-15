@@ -34,8 +34,17 @@ git add onnx
 
 1. Modify [cmake/vcpkg-ports/onnx/binskim.patch](/cmake/vcpkg-ports/onnx/binskim.patch) to be the same as [cmake/patches/onnx/onnx.patch](/cmake/patches/onnx/onnx.patch).
 2. The other patches are required/created by vcpkg repository to build ONNX. We just need to re-run diff to makes sure the patches can be applied in the updated ONNX version.
+   a. VCPKG relies these patches to build ONNX.
 3. Update [cmake/vcpkg-ports/onnx/portfile.cmake](/cmake/vcpkg-ports/onnx/portfile.cmake) with the correct commit id and SHA512. (alternatively, build it with the wrong SHA and ORT should tell you the expected one.)
-4. Try to build ONNXRUNTIME from source. If the build fails, please make the changes accordingly, or use binskim.patch if it's ONNX bugs. An example build:
+4. Upload your package: [Follow the instructions](https://microsoft.sharepoint.com/:o:/r/teams/ONNX2/_layouts/15/Doc.aspx?sourcedoc=%7B170774BE-E1C6-4F8B-A3AE-984F211FE410%7D&wd=target(Development.one%7C63D3AB47-51D1-4A62-9965-66882234BD44%2FUpdate%20a%20VCPKG%20package%7CB6AE6A97-94FC-4436-8FC6-08C21AE895DA%2F)&wdpartid=%7BB5CF19CC-40FE-0EC7-32B6-8119B427B32A%7D%7B1%7D&wdsectionfileid=%7B9DD25660-A195-48EA-B9E0-DF8B902AFDD7%7D&ovuser=72f988bf-86f1-41af-91ab-2d7cd011db47%2Ctitaiwang%40microsoft.com&clickparams=eyJBcHBOYW1lIjoiVGVhbXMtRGVza3RvcCIsIkFwcFZlcnNpb24iOiI0OS8yNTA5MTExNjAxNiIsIkhhc0ZlZGVyYXRlZFVzZXIiOmZhbHNlfQ%3D%3D&CID=fb9dcaa1-c0b5-1000-5597-c19e3adf468c&cidOR=SPO)one%7C63d3ab47-51d1-4a62-9965-66882234bd44%2FAdd%20or%20Update%20a%20C%2B%2B%20dependency%7Cb6ae6a97-94fc-4436-8fc6-08c21ae895da%2F%29&wdorigin=NavigationUrl
+
+Alternatively, directly run Terrapin to upload ONNX package (need SHA512):
+
+```
+C:\local\Terrapin\TerrapinRetrievalTool.exe -b https://vcpkg.storage.devpackages.microsoft.io/artifacts/ -a true -u Environment -p https://github.com/onnx/onnx/archive/866d145a8168e36f34741534df4c94d8e7588379.tar.gz -s 80e3a5db347bf3046a6fb8721f308c054c923aa5649ab704f0265e83bba6edac9f7e402dde2be3d9c01d3b291f5eb284eaba2df6986744161ece887e0c2fc845 -d "C:\Users\titaiwang\onnxruntime\build\Windows\vcpkg\downloads\onnx-onnx-866d145a8168e36f34741534df4c94d8e7588379.tar.gz.25136.part"
+```
+
+5. Try to build ONNXRUNTIME from source. If the build fails, please make the changes accordingly, or use binskim.patch if it's ONNX bugs. An example build:
 
 ```bash
 ./build.sh --config RelWithDebInfo --use_cuda --cuda_home /usr/local/cuda-12.6/ --cudnn_home /usr/local/cuda-12.6/ --build_wheel --parallel --skip_tests --use_vcpkg
@@ -58,10 +67,71 @@ If you want to do the command lines:
 python tools/python/gen_opkernel_doc.py --output_path docs/OperatorKernels.md
 ```
 
+The canonical Windows GPU Doc Gen CI workflow documents CPU, CUDA, DirectML, and the native WebGPU plugin.
+It has three phases: runtime build, WebGPU EP build, and documentation generation.
+
+For local regeneration, use separate build directories:
+
+- Build the runtime in `build` with `--use_cuda --use_dml --build_wheel --use_full_protobuf`, without WebGPU.
+- Build the WebGPU plugin in `build-webgpu` with `--use_webgpu shared_lib --use_full_protobuf`
+  and `--target onnxruntime_providers_webgpu`, without CUDA or DirectML. A second runtime wheel is not needed.
+
+Building the WebGPU plugin EP alongside the CUDA EP in the same CMake build tree is not supported.
+Build both the runtime and WebGPU plugin from the same checkout so the generated documentation reflects
+that checkout's kernel registrations.
+Full Protobuf preserves the schema-documentation configuration normally selected by `--gen_doc` during a build.
+
+Both documentation-generation examples below require a GPU accessible to WebGPU and CUDA.
+
+For local regeneration with the Visual Studio generator, install the runtime wheel from the first build
+into the active Python environment, then stage the plugin and its runtime dependency for documentation:
+
+```powershell
+$webgpuBin = ".\build-webgpu\RelWithDebInfo\RelWithDebInfo"
+$runtimeBin = ".\build\RelWithDebInfo\RelWithDebInfo"
+Copy-Item `
+  -LiteralPath "$webgpuBin\onnxruntime_providers_webgpu.dll", "$webgpuBin\dxcompiler.dll" `
+  -Destination $runtimeBin `
+  -ErrorAction Stop
+python tools\ci_build\build.py `
+  --build_dir build `
+  --config RelWithDebInfo `
+  --gen_doc validate `
+  --use_webgpu shared_lib
+```
+
+The final command only generates and validates documentation; it does not reconfigure either build tree.
+Use `--gen_doc` without `validate` to regenerate without rejecting differences from the checked-in files.
+Alternatively, run the operator-documentation generator directly:
+
+```powershell
+python tools\python\gen_opkernel_doc.py `
+  --providers CPU CUDA DML WebGPU `
+  --plugin-ep "WebGpuExecutionProvider:C:\build\RelWithDebInfo\RelWithDebInfo\onnxruntime_providers_webgpu.dll" `
+  --output_path docs\OperatorKernels.md
+```
+
+The plugin query uses default session options.
+Explicitly requested plugin libraries must load successfully and return a nonempty registry.
+
+After successful generation, CI uploads `updated-docs` on both matching and stale-document runs.
+It contains `OperatorKernels.md`, `ContribOperators.md`, and `generation-metadata.json` with the checkout SHA,
+runtime/plugin versions, options, and hashes. Stale documentation still fails validation: download the
+artifact and commit the updated Markdown files. Metadata is an artifact, not a source file to commit.
+Local `build.py --gen_doc` runs save the same artifact under the configuration's binary directory
+in `generated-docs/`.
+
 1. Update [js/web/docs/webgl-operators.md](/js/web/docs/webgl-operators.md) with the script: [generate-webgl-operator-md.ts](/js/web/script/generate-webgl-operator-md.ts)
 
 ```bash
-node /home/titaiwang/onnxruntime/js/web/script/generate-webgl-operator-md.js
+# Install dependencies at the parent JS level
+cd /path/to/onnxruntime/js
+npm install
+# Install dependencies at the web level
+cd /path/to/onnxruntime/js/web
+npm install
+# Build the doc
+npm run build:doc
 ```
 
 ### Update requirements.txt

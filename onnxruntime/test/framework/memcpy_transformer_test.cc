@@ -2,13 +2,15 @@
 // Licensed under the MIT License.
 
 #include <iterator>
+#include <memory>
 
 #include "core/framework/execution_providers.h"
+#include "core/framework/kernel_registry.h"
 #include "core/optimizer/transformer_memcpy.h"
 #include "core/graph/model.h"
 #include "default_providers.h"
 #include "gtest/gtest.h"
-#include "test_utils.h"
+#include "test/unittest_util/framework_test_utils.h"
 #include "test/test_environment.h"
 #include "asserts.h"
 
@@ -71,7 +73,142 @@ void ExpectCopy(const onnxruntime::Node& source, const std::string copy_op,
   }
   EXPECT_TRUE(false) << "Copy node expected but not found";
 }
+
+namespace {
+
+class MemcpyTestExecutionProvider : public IExecutionProvider {
+ public:
+  MemcpyTestExecutionProvider()
+      : IExecutionProvider("MemcpyTestExecutionProvider",
+                           OrtDevice(OrtDevice::GPU, OrtDevice::MemType::DEFAULT, OrtDevice::VendorIds::NONE, 0)) {}
+};
+
+}  // namespace
+
+TEST(TransformerTest, MemcpyTransformerRejectsInvalidProviderAssignment) {
+  const auto& logger = DefaultLoggingManager().DefaultLogger();
+  for (const auto& assignment : {std::string{}, std::string{"MissingExecutionProvider"}}) {
+    SCOPED_TRACE(assignment);
+    Model model("invalid_provider_assignment", false, logger);
+    auto& graph = model.MainGraph();
+    TypeProto tensor_type;
+    tensor_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_FLOAT);
+    tensor_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(4);
+    auto& input = graph.GetOrCreateNodeArg("input", &tensor_type);
+    auto& intermediate = graph.GetOrCreateNodeArg("intermediate", &tensor_type);
+    auto& output = graph.GetOrCreateNodeArg("output", &tensor_type);
+    auto& valid_node = graph.AddNode("valid_ceil", "Ceil", "", ArgMap{&input}, ArgMap{&intermediate});
+    valid_node.SetExecutionProviderType("MemcpyTestExecutionProvider");
+    auto& node = graph.AddNode("unsupported_ceil", "Ceil", "", ArgMap{&intermediate}, ArgMap{&output});
+    node.SetExecutionProviderType(assignment);
+    ASSERT_STATUS_OK(graph.Resolve());
+
+    MemcpyTestExecutionProvider gpu_provider;
+    auto cpu_provider = DefaultCpuExecutionProvider();
+    InlinedVector<gsl::not_null<const IExecutionProvider*>> providers;
+    providers.emplace_back(&gpu_provider);
+    providers.emplace_back(cpu_provider.get());
+    KernelRegistryManager registry_manager;
+    MemcpyTransformer transformer(std::move(providers), registry_manager);
+    bool modified = false;
+    const auto status = transformer.Apply(graph, modified, logger);
+    EXPECT_EQ(status.Code(), assignment.empty() ? common::StatusCode::NOT_IMPLEMENTED
+                                                : common::StatusCode::INVALID_ARGUMENT);
+    EXPECT_NE(status.ErrorMessage().find("unsupported_ceil"), std::string::npos);
+    EXPECT_FALSE(modified);
+    EXPECT_EQ(graph.NumberOfNodes(), 2);
+    EXPECT_EQ(valid_node.GetExecutionProviderType(), "MemcpyTestExecutionProvider");
+    EXPECT_EQ(valid_node.OutputDefs()[0], &intermediate);
+    EXPECT_EQ(node.InputDefs()[0], &intermediate);
+    EXPECT_EQ(node.GetExecutionProviderType(), assignment);
+  }
+}
+
+TEST(TransformerTest, MemcpyTransformerPreservesAssignedCpuNode) {
+  const auto& logger = DefaultLoggingManager().DefaultLogger();
+  Model model("valid_provider_assignment", false, logger);
+  auto& graph = model.MainGraph();
+  TypeProto tensor_type;
+  tensor_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_FLOAT);
+  tensor_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(4);
+  auto& input = graph.GetOrCreateNodeArg("input", &tensor_type);
+  auto& output = graph.GetOrCreateNodeArg("output", &tensor_type);
+  auto& node = graph.AddNode("cpu_ceil", "Ceil", "", ArgMap{&input}, ArgMap{&output});
+  node.SetExecutionProviderType(kCpuExecutionProvider);
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  MemcpyTestExecutionProvider gpu_provider;
+  auto cpu_provider = DefaultCpuExecutionProvider();
+  InlinedVector<gsl::not_null<const IExecutionProvider*>> providers;
+  providers.emplace_back(&gpu_provider);
+  providers.emplace_back(cpu_provider.get());
+  KernelRegistryManager registry_manager;
+  MemcpyTransformer transformer(std::move(providers), registry_manager);
+  bool modified = false;
+  ASSERT_STATUS_OK(transformer.Apply(graph, modified, logger));
+  EXPECT_FALSE(modified);
+  EXPECT_EQ(graph.NumberOfNodes(), 1);
+  EXPECT_EQ(node.GetExecutionProviderType(), kCpuExecutionProvider);
+}
+
+TEST(TransformerTest, MemcpyTransformerReportsInsertedCopies) {
+  const auto& logger = DefaultLoggingManager().DefaultLogger();
+  Model model("provider_copy_insertion", false, logger);
+  auto& graph = model.MainGraph();
+  TypeProto tensor_type;
+  tensor_type.mutable_tensor_type()->set_elem_type(TensorProto_DataType_FLOAT);
+  tensor_type.mutable_tensor_type()->mutable_shape()->add_dim()->set_dim_value(4);
+  auto& input = graph.GetOrCreateNodeArg("input", &tensor_type);
+  auto& intermediate = graph.GetOrCreateNodeArg("intermediate", &tensor_type);
+  auto& gpu_output = graph.GetOrCreateNodeArg("gpu_output", &tensor_type);
+  auto& output = graph.GetOrCreateNodeArg("output", &tensor_type);
+  auto& cpu_node = graph.AddNode("cpu_ceil", "Ceil", "", ArgMap{&input}, ArgMap{&intermediate});
+  cpu_node.SetExecutionProviderType(kCpuExecutionProvider);
+  auto& gpu_node = graph.AddNode("gpu_ceil", "Ceil", "", ArgMap{&intermediate}, ArgMap{&gpu_output});
+  MemcpyTestExecutionProvider gpu_provider;
+  gpu_node.SetExecutionProviderType(gpu_provider.Type());
+  auto& cpu_output_node = graph.AddNode("cpu_output_ceil", "Ceil", "", ArgMap{&gpu_output}, ArgMap{&output});
+  cpu_output_node.SetExecutionProviderType(kCpuExecutionProvider);
+  ASSERT_STATUS_OK(graph.Resolve());
+
+  auto cpu_provider = DefaultCpuExecutionProvider();
+  InlinedVector<gsl::not_null<const IExecutionProvider*>> providers;
+  providers.emplace_back(&gpu_provider);
+  providers.emplace_back(cpu_provider.get());
+  KernelRegistryManager registry_manager;
+  auto kernel_registry = std::make_shared<KernelRegistry>();
+  auto kernel_def = KernelDefBuilder()
+                        .SetName("Ceil")
+                        .SetDomain(kOnnxDomain)
+                        .SinceVersion(gpu_node.SinceVersion())
+                        .Provider(gpu_provider.Type())
+                        .TypeConstraint("T", DataTypeImpl::GetTensorType<float>())
+                        .Build();
+  // Copy insertion needs kernel metadata, but does not execute the kernel.
+  ASSERT_STATUS_OK(kernel_registry->Register(KernelCreateInfo(std::move(kernel_def), nullptr)));
+  registry_manager.RegisterKernelRegistry(kernel_registry);
+  MemcpyTransformer transformer(std::move(providers), registry_manager);
+  bool modified = false;
+  ASSERT_STATUS_OK(transformer.Apply(graph, modified, logger));
+  EXPECT_TRUE(modified);
+  EXPECT_EQ(graph.NumberOfNodes(), 5);
+  ExpectCopy(cpu_node, "MemcpyFromHost", gpu_node, 0);
+  ExpectCopy(gpu_node, "MemcpyToHost", cpu_output_node, 0);
+  EXPECT_EQ(cpu_node.GetExecutionProviderType(), kCpuExecutionProvider);
+  EXPECT_EQ(cpu_output_node.GetExecutionProviderType(), kCpuExecutionProvider);
+  EXPECT_EQ(gpu_node.GetExecutionProviderType(), gpu_provider.Type());
+}
+
 #ifdef USE_CUDA
+
+static InlinedVector<gsl::not_null<const IExecutionProvider*>> GetNotNullProviderPtrs(
+    const ExecutionProviders& providers) {
+  InlinedVector<gsl::not_null<const IExecutionProvider*>> not_null_provider_ptrs{};
+  for (auto& provider_ptr : providers) {
+    not_null_provider_ptrs.emplace_back(provider_ptr.get());
+  }
+  return not_null_provider_ptrs;
+}
 
 TEST(TransformerTest, MemcpyTransformerTest) {
   std::unordered_map<std::string, int> domain_to_version;
@@ -112,7 +249,11 @@ TEST(TransformerTest, MemcpyTransformerTest) {
   KernelRegistryManager test_registry_manager;
   ASSERT_STATUS_OK(test_registry_manager.RegisterKernels(execution_providers));
 
-  MemcpyTransformer transformer({onnxruntime::kCudaExecutionProvider}, test_registry_manager);
+  InlinedVector<gsl::not_null<const IExecutionProvider*>> providers;
+  for (auto& provider_ptr : execution_providers) {
+    providers.push_back(provider_ptr.get());
+  }
+  MemcpyTransformer transformer(GetNotNullProviderPtrs(execution_providers), test_registry_manager);
 
   bool modified = false;
   status = transformer.Apply(graph, modified, DefaultLoggingManager().DefaultLogger());
@@ -167,7 +308,7 @@ TEST(TransformerTest, MemcpyTransformerTestCudaFirst) {
   KernelRegistryManager test_registry_manager;
   ASSERT_STATUS_OK(test_registry_manager.RegisterKernels(execution_providers));
 
-  MemcpyTransformer transformer({onnxruntime::kCudaExecutionProvider}, test_registry_manager);
+  MemcpyTransformer transformer(GetNotNullProviderPtrs(execution_providers), test_registry_manager);
 
   bool modified = false;
   status = transformer.Apply(graph, modified, DefaultLoggingManager().DefaultLogger());
@@ -262,6 +403,8 @@ TEST(TransformerTest, TestInitializerDuplicationInSubgraph) {
   if_node.AddAttribute("then_branch", subgraph.ToGraphProto());
   if_node.AddAttribute("else_branch", subgraph.ToGraphProto());
 
+  if_node.SetExecutionProviderType(onnxruntime::kCpuExecutionProvider);
+
   onnxruntime::Graph* subgraph_1 = if_node.GetMutableGraphAttribute("then_branch");
   for (auto& node : subgraph_1->Nodes()) {
     if (node.Name() == "node2") {
@@ -287,7 +430,7 @@ TEST(TransformerTest, TestInitializerDuplicationInSubgraph) {
   KernelRegistryManager test_registry_manager;
   ASSERT_STATUS_OK(test_registry_manager.RegisterKernels(execution_providers));
 
-  MemcpyTransformer transformer({onnxruntime::kCudaExecutionProvider}, test_registry_manager);
+  MemcpyTransformer transformer(GetNotNullProviderPtrs(execution_providers), test_registry_manager);
 
   bool modified = false;
   ASSERT_STATUS_OK(transformer.Apply(graph, modified, DefaultLoggingManager().DefaultLogger()));
@@ -329,7 +472,7 @@ TEST(TransformerTest, MemcpyTransformerTestGraphInputConsumedOnMultipleDevices) 
   KernelRegistryManager test_registry_manager;
   ASSERT_STATUS_OK(test_registry_manager.RegisterKernels(execution_providers));
 
-  MemcpyTransformer transformer({onnxruntime::kCudaExecutionProvider}, test_registry_manager);
+  MemcpyTransformer transformer(GetNotNullProviderPtrs(execution_providers), test_registry_manager);
 
   bool modified = false;
   status = transformer.Apply(graph, modified, DefaultLoggingManager().DefaultLogger());
@@ -398,6 +541,8 @@ TEST(TransformerTest, MemcpyTransformerTestImplicitInputConsumedOnMultipleDevice
   if_node.AddAttribute("then_branch", subgraph.ToGraphProto());
   if_node.AddAttribute("else_branch", subgraph.ToGraphProto());
 
+  if_node.SetExecutionProviderType(onnxruntime::kCpuExecutionProvider);
+
   graph.SetInputs({&i1_def, &i2_def});
 
   onnxruntime::Graph* subgraph_1 = if_node.GetMutableGraphAttribute("then_branch");
@@ -431,7 +576,7 @@ TEST(TransformerTest, MemcpyTransformerTestImplicitInputConsumedOnMultipleDevice
   KernelRegistryManager test_registry_manager;
   ASSERT_STATUS_OK(test_registry_manager.RegisterKernels(execution_providers));
 
-  MemcpyTransformer transformer({onnxruntime::kCudaExecutionProvider}, test_registry_manager);
+  MemcpyTransformer transformer(GetNotNullProviderPtrs(execution_providers), test_registry_manager);
 
   bool modified = false;
   status = transformer.Apply(graph, modified, DefaultLoggingManager().DefaultLogger());

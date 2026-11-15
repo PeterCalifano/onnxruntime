@@ -11,3 +11,9 @@
 
 # make sure build.sh retains Unix line endings, even when checked out on windows.
 *.sh text eol=lf
+
+# Git hooks must have Unix line endings to work on all platforms
+.githooks/* text eol=lf
+
+# Match the pinned SDK archive when patch runs in binary mode on Windows.
+cmake/patches/cpp_client_telemetry/*.patch text eol=lf

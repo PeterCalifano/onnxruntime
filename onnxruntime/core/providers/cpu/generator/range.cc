@@ -4,12 +4,12 @@
 #include "core/providers/cpu/generator/range.h"
 
 #include <cmath>
+#include <limits>
+#include <type_traits>
 
 #include "core/providers/op_kernel_type_control.h"
-// TODO: fix the warnings
-#if defined(_MSC_VER) && !defined(__clang__)
-#pragma warning(disable : 26451)
-#endif
+#include "core/util/range_helper.h"
+
 namespace onnxruntime {
 
 namespace op_kernel_type_control {
@@ -46,9 +46,24 @@ ONNX_OPERATOR_KERNEL_EX(
 
 #endif
 
-ONNX_CPU_OPERATOR_KERNEL(
+ONNX_CPU_OPERATOR_VERSIONED_KERNEL(
     Range,
     11,
+    26,
+    KernelDefBuilder()
+        .TypeConstraint("T",
+                        BuildKernelDefConstraintsFromTypeList<EnabledRangeDataTypes>()),
+    Range);
+
+// Opset 27 added float16/bfloat16 to the type constraint and a stash_type attribute.
+// This kernel continues to natively support the common numeric types only; a native
+// float16/bfloat16 kernel is a follow-up enhancement. Note that float16/bfloat16 Range
+// models still execute correctly today: Range-27 carries an ONNX function body that ORT
+// expands into primitive ops at graph-partition time, so the follow-up is about adding an
+// efficient native kernel, not about fixing broken functionality.
+ONNX_CPU_OPERATOR_KERNEL(
+    Range,
+    27,
     KernelDefBuilder()
         .TypeConstraint("T",
                         BuildKernelDefConstraintsFromTypeList<EnabledRangeDataTypes>()),
@@ -65,14 +80,38 @@ static Status ComputeRange(
   if (delta == T{0}) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT, "delta in Range operator can not be zero!");
   }
-  int64_t n = static_cast<int64_t>(ceil((1.0 * (limit - start)) / delta));
-  if (n <= 0)
-    n = 0;
+  int64_t n = 0;
+  if constexpr (std::is_integral_v<T>) {
+    const uint64_t count = ComputeIntegerRangeCount(start, limit, delta);
+    if (count > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "Range: the computed number of elements exceeds the supported range.");
+    }
+    n = static_cast<int64_t>(count);
+  } else {
+    double count = ceil((static_cast<double>(limit) - static_cast<double>(start)) / static_cast<double>(delta));
+    if (!std::isfinite(count)) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "Range: the computed number of elements is not a finite value.");
+    }
+    // Clamp empty/backward ranges before converting. double(INT64_MAX) rounds up to 2^63,
+    // so reject that boundary before the cast rather than comparing to the rounded maximum.
+    if (count > 0) {
+      if (count >= 9223372036854775808.0) {
+        return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                               "Range: the computed number of elements exceeds the supported range.");
+      }
+      n = static_cast<int64_t>(count);
+    }
+  }
   TensorShape shape = {n};
   T* y = ctx->Output(0, shape)->MutableData<T>();
   for (int64_t i = 0; i < n; ++i) {
     *y++ = start;
-    start += delta;
+    // The unused value after the final element can overflow even for a valid range.
+    if (i + 1 < n) {
+      start += delta;
+    }
   }
 
   return Status::OK();

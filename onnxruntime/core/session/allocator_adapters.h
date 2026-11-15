@@ -25,6 +25,7 @@ struct OrtAllocatorImplWrappingIAllocator final : public OrtAllocatorImpl {
   ~OrtAllocatorImplWrappingIAllocator() override = default;
 
   void* Alloc(size_t size);
+  void* AllocOnStream(size_t size, OrtSyncStream* stream);
   void Free(void* p);
   void* Reserve(size_t size);
 
@@ -56,13 +57,51 @@ class IAllocatorImplWrappingOrtAllocator final : public IAllocator {
   void Free(void* p) override;
   void* Reserve(size_t size) override;
 
-  const OrtAllocator* GetWrappedOrtAllocator() const {
+  bool IsStreamAware() const override;
+  void* AllocOnStream(size_t size, Stream* stream) override;
+
+#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
+  const OrtAllocator* GetWrappedOrtAllocator() const override {
     return ort_allocator_.get();
   }
+#endif
 
   void GetStats(AllocatorStats* stats) override;
 
   ORT_DISALLOW_COPY_AND_ASSIGNMENT(IAllocatorImplWrappingOrtAllocator);
+
+ private:
+  OrtAllocatorUniquePtr ort_allocator_ = nullptr;
+};
+
+/// Wraps an OrtAllocator* that supports Shrink() as an IArena.
+/// This allows session-level code to discover and call Shrink() through the standard IArena interface.
+/// ReleaseStreamBuffers() is intentionally a no-op: plugin EPs handle stream cleanup internally
+/// via OrtSyncStreamImpl::OnSessionRunEnd.
+class IArenaImplWrappingOrtAllocator final : public IArena {
+ public:
+  explicit IArenaImplWrappingOrtAllocator(OrtAllocatorUniquePtr ort_allocator);
+
+  void* Alloc(size_t size) override;
+  void Free(void* p) override;
+  void* Reserve(size_t size) override;
+
+  bool IsStreamAware() const override;
+  void* AllocOnStream(size_t size, Stream* stream) override;
+
+  void GetStats(AllocatorStats* stats) override;
+
+  Status Shrink() override;
+  // ReleaseStreamBuffers is intentionally not overridden — the default IArena no-op is correct.
+  // Plugin EPs handle stream buffer cleanup internally via OnSessionRunEnd.
+
+#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
+  const OrtAllocator* GetWrappedOrtAllocator() const override {
+    return ort_allocator_.get();
+  }
+#endif
+
+  ORT_DISALLOW_COPY_AND_ASSIGNMENT(IArenaImplWrappingOrtAllocator);
 
  private:
   OrtAllocatorUniquePtr ort_allocator_ = nullptr;

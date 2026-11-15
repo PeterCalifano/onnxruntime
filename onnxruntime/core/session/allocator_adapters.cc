@@ -2,7 +2,9 @@
 // Licensed under the MIT License.
 
 #include "allocator_adapters.h"
+#include "core/common/parse_string.h"
 #include "core/framework/error_code_helper.h"
+#include "core/framework/plugin_ep_stream.h"
 #include "core/session/abi_devices.h"
 #include "core/session/abi_key_value_pairs.h"
 #include "core/session/environment.h"
@@ -21,24 +23,55 @@ namespace {
 // `IAllocatorImplWrappingOrtAllocator` to ensure compatibility.
 constexpr uint32_t kOrtAllocatorReserveMinVersion = 18;
 constexpr uint32_t kOrtAllocatorStatsMinVersion = 23;
+constexpr uint32_t kOrtAllocatorAllocOnStreamMinVersion = 23;
+constexpr uint32_t kOrtAllocatorShrinkMinVersion = 25;
+
+// Shared helper to parse OrtKeyValuePairs stats into AllocatorStats.
+// Used by both IAllocatorImplWrappingOrtAllocator and IArenaImplWrappingOrtAllocator.
+void GetStatsFromOrtAllocator(OrtAllocator* ort_allocator, AllocatorStats* stats) {
+  if (ort_allocator->version >= kOrtAllocatorStatsMinVersion && ort_allocator->GetStats) {
+    Ort::UnownedAllocator allocator(ort_allocator);
+    Ort::KeyValuePairs kvps = allocator.GetStats();
+
+    std::vector<const char*> keys, values;
+    kvps.GetKeyValuePairs(keys, values);
+
+    for (size_t i = 0; i < keys.size(); ++i) {
+      int64_t val = 0;
+      if (!TryParseStringWithClassicLocale(std::string_view(values[i]), val)) {
+        continue;  // skip unparseable entries
+      }
+      stats->SetFromKeyValue(keys[i], val);
+    }
+  }
+}
+
 }  // namespace
 
 OrtAllocatorImplWrappingIAllocator::OrtAllocatorImplWrappingIAllocator(onnxruntime::AllocatorPtr&& i_allocator)
     : i_allocator_(std::move(i_allocator)) {
   OrtAllocator::version = ORT_API_VERSION;
-  OrtAllocator::Alloc =
-      [](OrtAllocator* this_, size_t size) { return static_cast<OrtAllocatorImplWrappingIAllocator*>(this_)->Alloc(size); };
-  OrtAllocator::Free =
-      [](OrtAllocator* this_, void* p) { static_cast<OrtAllocatorImplWrappingIAllocator*>(this_)->Free(p); };
-  OrtAllocator::Info =
-      [](const OrtAllocator* this_) { return static_cast<const OrtAllocatorImplWrappingIAllocator*>(this_)->Info(); };
+
+  OrtAllocator::Alloc = [](OrtAllocator* this_, size_t size) {
+    return static_cast<OrtAllocatorImplWrappingIAllocator*>(this_)->Alloc(size);
+  };
+
+  OrtAllocator::Free = [](OrtAllocator* this_, void* p) {
+    static_cast<OrtAllocatorImplWrappingIAllocator*>(this_)->Free(p);
+  };
+
+  OrtAllocator::Info = [](const OrtAllocator* this_) {
+    return static_cast<const OrtAllocatorImplWrappingIAllocator*>(this_)->Info();
+  };
+
   if (OrtAllocator::version >= kOrtAllocatorReserveMinVersion) {
-    OrtAllocator::Reserve =
-        [](OrtAllocator* this_, size_t size) { return static_cast<OrtAllocatorImplWrappingIAllocator*>(this_)->Reserve(size); };
+    OrtAllocator::Reserve = [](OrtAllocator* this_, size_t size) {
+      return static_cast<OrtAllocatorImplWrappingIAllocator*>(this_)->Reserve(size);
+    };
   }
+
   if (OrtAllocator::version >= kOrtAllocatorStatsMinVersion) {
-    OrtAllocator::GetStats =
-        [](const OrtAllocator* this_, OrtKeyValuePairs** stats) noexcept -> OrtStatusPtr {
+    OrtAllocator::GetStats = [](const OrtAllocator* this_, OrtKeyValuePairs** stats) noexcept -> OrtStatusPtr {
       API_IMPL_BEGIN
       auto kvp = std::make_unique<OrtKeyValuePairs>();
       const auto& stats_map = static_cast<const OrtAllocatorImplWrappingIAllocator*>(this_)->Stats();
@@ -48,10 +81,23 @@ OrtAllocatorImplWrappingIAllocator::OrtAllocatorImplWrappingIAllocator(onnxrunti
       API_IMPL_END
     };
   }
+
+  if (OrtAllocator::version >= kOrtAllocatorAllocOnStreamMinVersion) {
+    OrtAllocator::AllocOnStream = [](OrtAllocator* this_, size_t size, OrtSyncStream* stream) {
+      return static_cast<OrtAllocatorImplWrappingIAllocator*>(this_)->AllocOnStream(size, stream);
+    };
+  }
+
+  // Shrink is not forwarded through the generic adapter — only plugin allocators implement it directly.
+  OrtAllocator::Shrink = nullptr;
 }
 
 void* OrtAllocatorImplWrappingIAllocator::Alloc(size_t size) {
   return i_allocator_->Alloc(size);
+}
+
+void* OrtAllocatorImplWrappingIAllocator::AllocOnStream(size_t size, OrtSyncStream* stream) {
+  return i_allocator_->AllocOnStream(size, static_cast<Stream*>(stream));
 }
 
 void* OrtAllocatorImplWrappingIAllocator::Reserve(size_t size) {
@@ -67,6 +113,22 @@ const OrtMemoryInfo* OrtAllocatorImplWrappingIAllocator::Info() const {
 }
 
 std::unordered_map<std::string, std::string> OrtAllocatorImplWrappingIAllocator::Stats() const {
+  // Plugin EP allocators are not available in a pure minimal build.
+#if !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
+  const auto* ort_allocator = i_allocator_->GetWrappedOrtAllocator();
+  if (ort_allocator != nullptr && ort_allocator->version >= kOrtAllocatorStatsMinVersion && ort_allocator->GetStats) {
+    Ort::UnownedAllocator allocator(const_cast<OrtAllocator*>(ort_allocator));
+    Ort::KeyValuePairs kvps = allocator.GetStats();
+    std::vector<const char*> keys, values;
+    kvps.GetKeyValuePairs(keys, values);
+    std::unordered_map<std::string, std::string> entries;
+    for (size_t index = 0; index < keys.size(); ++index) {
+      entries.emplace(keys[index], values[index]);
+    }
+    return entries;
+  }
+#endif  // !defined(ORT_MINIMAL_BUILD) || defined(ORT_EXTENDED_MINIMAL_BUILD)
+
   AllocatorStats stats{};
   i_allocator_->GetStats(&stats);
 
@@ -75,6 +137,7 @@ std::unordered_map<std::string, std::string> OrtAllocatorImplWrappingIAllocator:
   if (stats.num_allocs > 0 || stats.bytes_limit != 0) {
     entries.insert_or_assign("Limit", std::to_string(stats.bytes_limit));
     entries.insert_or_assign("InUse", std::to_string(stats.bytes_in_use));
+    entries.insert_or_assign("RequestedInUse", std::to_string(stats.bytes_requested_in_use));
     entries.insert_or_assign("TotalAllocated", std::to_string(stats.total_allocated_bytes));
     entries.insert_or_assign("MaxInUse", std::to_string(stats.max_bytes_in_use));
     entries.insert_or_assign("NumAllocs", std::to_string(stats.num_allocs));
@@ -92,9 +155,8 @@ onnxruntime::AllocatorPtr OrtAllocatorImplWrappingIAllocator::GetWrappedIAllocat
 
 IAllocatorImplWrappingOrtAllocator::IAllocatorImplWrappingOrtAllocator(OrtAllocator* ort_allocator)
     : IAllocator(*ort_allocator->Info(ort_allocator)) {
-  ort_allocator_ = OrtAllocatorUniquePtr(ort_allocator, [](OrtAllocator*) {
-    // no-op
-  });
+  void (*noop_deleter)(OrtAllocator*) = [](OrtAllocator*) {};
+  ort_allocator_ = OrtAllocatorUniquePtr(ort_allocator, noop_deleter);
 }
 
 IAllocatorImplWrappingOrtAllocator::IAllocatorImplWrappingOrtAllocator(OrtAllocatorUniquePtr ort_allocator)
@@ -102,6 +164,18 @@ IAllocatorImplWrappingOrtAllocator::IAllocatorImplWrappingOrtAllocator(OrtAlloca
 }
 
 void* IAllocatorImplWrappingOrtAllocator::Alloc(size_t size) {
+  return ort_allocator_->Alloc(ort_allocator_.get(), size);
+}
+
+bool IAllocatorImplWrappingOrtAllocator::IsStreamAware() const {
+  return ort_allocator_->version >= kOrtAllocatorAllocOnStreamMinVersion && ort_allocator_->AllocOnStream != nullptr;
+}
+
+void* IAllocatorImplWrappingOrtAllocator::AllocOnStream(size_t size, Stream* stream) {
+  if (ort_allocator_->version >= kOrtAllocatorAllocOnStreamMinVersion && ort_allocator_->AllocOnStream) {
+    return ort_allocator_->AllocOnStream(ort_allocator_.get(), size, static_cast<OrtSyncStream*>(stream));
+  }
+
   return ort_allocator_->Alloc(ort_allocator_.get(), size);
 }
 
@@ -119,41 +193,55 @@ void IAllocatorImplWrappingOrtAllocator::Free(void* p) {
 
 void IAllocatorImplWrappingOrtAllocator::GetStats(AllocatorStats* stats) {
   *stats = {};
+  GetStatsFromOrtAllocator(ort_allocator_.get(), stats);
+}
 
-  if (ort_allocator_->version >= kOrtAllocatorStatsMinVersion && ort_allocator_->GetStats) {
-    OrtKeyValuePairs* kvps = nullptr;
-    Ort::ThrowOnError(ort_allocator_->GetStats(ort_allocator_.get(), &kvps));
+// ---------------------------------------------------------------------------
+// IArenaImplWrappingOrtAllocator
+// ---------------------------------------------------------------------------
 
-    auto release_fn = [](OrtKeyValuePairs** kvp) {
-      OrtApis::ReleaseKeyValuePairs(*kvp);
-    };
+IArenaImplWrappingOrtAllocator::IArenaImplWrappingOrtAllocator(OrtAllocatorUniquePtr ort_allocator)
+    : IArena(*ort_allocator->Info(ort_allocator.get())), ort_allocator_(std::move(ort_allocator)) {
+}
 
-    std::unique_ptr<OrtKeyValuePairs*, decltype(release_fn)> kvp_guard(&kvps, release_fn);
+void* IArenaImplWrappingOrtAllocator::Alloc(size_t size) {
+  return ort_allocator_->Alloc(ort_allocator_.get(), size);
+}
 
-    const auto keys = kvps->Keys(), values = kvps->Values();
+void IArenaImplWrappingOrtAllocator::Free(void* p) {
+  return ort_allocator_->Free(ort_allocator_.get(), p);
+}
 
-    for (size_t i = 0; i < keys.size(); ++i) {
-      if (strcmp(keys[i], "Limit") == 0) {
-        stats->bytes_limit = std::stoll(values[i]);
-      } else if (strcmp(keys[i], "InUse") == 0) {
-        stats->bytes_in_use = std::stoll(values[i]);
-      } else if (strcmp(keys[i], "TotalAllocated") == 0) {
-        stats->total_allocated_bytes = std::stoll(values[i]);
-      } else if (strcmp(keys[i], "MaxInUse") == 0) {
-        stats->max_bytes_in_use = std::stoll(values[i]);
-      } else if (strcmp(keys[i], "NumAllocs") == 0) {
-        stats->num_allocs = std::stoll(values[i]);
-      } else if (strcmp(keys[i], "NumReserves") == 0) {
-        stats->num_reserves = std::stoll(values[i]);
-      } else if (strcmp(keys[i], "NumArenaExtensions") == 0) {
-        stats->num_arena_extensions = std::stoll(values[i]);
-      } else if (strcmp(keys[i], "NumArenaShrinkages") == 0) {
-        stats->num_arena_shrinkages = std::stoll(values[i]);
-      } else if (strcmp(keys[i], "MaxAllocSize") == 0) {
-        stats->max_alloc_size = std::stoll(values[i]);
-      }
-    }
+void* IArenaImplWrappingOrtAllocator::Reserve(size_t size) {
+  if (ort_allocator_->version >= kOrtAllocatorReserveMinVersion && ort_allocator_->Reserve) {
+    return ort_allocator_->Reserve(ort_allocator_.get(), size);
   }
+
+  return ort_allocator_->Alloc(ort_allocator_.get(), size);
+}
+
+bool IArenaImplWrappingOrtAllocator::IsStreamAware() const {
+  return ort_allocator_->version >= kOrtAllocatorAllocOnStreamMinVersion && ort_allocator_->AllocOnStream != nullptr;
+}
+
+void* IArenaImplWrappingOrtAllocator::AllocOnStream(size_t size, Stream* stream) {
+  if (ort_allocator_->version >= kOrtAllocatorAllocOnStreamMinVersion && ort_allocator_->AllocOnStream) {
+    return ort_allocator_->AllocOnStream(ort_allocator_.get(), size, static_cast<OrtSyncStream*>(stream));
+  }
+
+  return ort_allocator_->Alloc(ort_allocator_.get(), size);
+}
+
+void IArenaImplWrappingOrtAllocator::GetStats(AllocatorStats* stats) {
+  *stats = {};
+  GetStatsFromOrtAllocator(ort_allocator_.get(), stats);
+}
+
+Status IArenaImplWrappingOrtAllocator::Shrink() {
+  if (ort_allocator_->version >= kOrtAllocatorShrinkMinVersion && ort_allocator_->Shrink) {
+    return ToStatusAndRelease(ort_allocator_->Shrink(ort_allocator_.get()));
+  }
+  return Status::OK();
 }
 
 }  // namespace onnxruntime

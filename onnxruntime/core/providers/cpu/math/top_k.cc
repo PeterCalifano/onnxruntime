@@ -25,9 +25,21 @@
 #include <queue>
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 #include <core/common/safeint.h>
 
 namespace onnxruntime {
+
+// NaN is ordered above every other value, as in the CUDA kernel, so that the comparators below are a strict
+// weak ordering. Without this, a NaN compares as equal to everything and the selected elements are arbitrary.
+template <typename T>
+inline bool IsNaNValue(const T& value) {
+  if constexpr (std::is_floating_point_v<T>) {
+    return std::isnan(value);
+  } else {
+    return false;
+  }
+}
 
 template <typename T>
 struct GreaterValueCmp {
@@ -36,13 +48,29 @@ struct GreaterValueCmp {
   }
 
   bool operator()(const int64_t lhs_idx, const int64_t rhs_idx) const {
-    return (data_[lhs_idx] > data_[rhs_idx] ||
-            // when values are equal, we want lhs to get higher "priority"
-            // if its corresponding index comes first (i.e.) is lower
-            (data_[lhs_idx] == data_[rhs_idx] && lhs_idx < rhs_idx));
+    const T& lhs = data_[lhs_idx];
+    const T& rhs = data_[rhs_idx];
+    if (lhs > rhs) {
+      return true;
+    }
+    if (lhs < rhs) {
+      return false;
+    }
+    const bool lhs_nan = IsNaNValue(lhs);
+    if (lhs_nan != IsNaNValue(rhs)) {
+      return lhs_nan;
+    }
+    // when values are equal, we want lhs to get higher "priority"
+    // if its corresponding index comes first (i.e.) is lower
+    return lhs_idx < rhs_idx;
   }
 
   bool CompareValueOnly(const T& lhs, const T& rhs) const {
+    return !(lhs <= rhs) && !IsNaNValue(rhs);
+  }
+
+  // Only valid when neither value is NaN.
+  static bool CompareNonNaNValues(const T& lhs, const T& rhs) {
     return lhs > rhs;
   }
 
@@ -58,13 +86,29 @@ struct LesserValueCmp {
   }
 
   bool operator()(const int64_t lhs_idx, const int64_t rhs_idx) const {
-    return (data_[lhs_idx] < data_[rhs_idx] ||
-            // when values are equal, we want lhs to get higher "priority"
-            // if its corresponding index comes first (i.e.) is lower
-            (data_[lhs_idx] == data_[rhs_idx] && lhs_idx < rhs_idx));
+    const T& lhs = data_[lhs_idx];
+    const T& rhs = data_[rhs_idx];
+    if (lhs < rhs) {
+      return true;
+    }
+    if (lhs > rhs) {
+      return false;
+    }
+    const bool rhs_nan = IsNaNValue(rhs);
+    if (IsNaNValue(lhs) != rhs_nan) {
+      return rhs_nan;
+    }
+    // when values are equal, we want lhs to get higher "priority"
+    // if its corresponding index comes first (i.e.) is lower
+    return lhs_idx < rhs_idx;
   }
 
   bool CompareValueOnly(const T& lhs, const T& rhs) const {
+    return !(lhs >= rhs) && !IsNaNValue(lhs);
+  }
+
+  // Only valid when neither value is NaN.
+  static bool CompareNonNaNValues(const T& lhs, const T& rhs) {
     return lhs < rhs;
   }
 
@@ -197,12 +241,29 @@ static void FindTopKElements(const Tensor* input, const TensorShape& input_shape
               const auto* cur_value = input_data + cur_idx;  // using pointer to data is faster than input_data[cur_idx]
               auto best = *cur_value;                        // save best value so we only have one load in the CompareValueOnly call
               int64_t top_idx = cur_idx;
+              bool has_nan = IsNaNValue(best);
 
+              // the plain comparison keeps this loop fast. it is wrong when a NaN is present, so such a
+              // row is scanned again below with the NaN aware comparison.
               for (int64_t l = 1; l < num_blocks; ++l) {
                 cur_value += block_slice;
-                if (comparer.CompareValueOnly(*cur_value, best)) {
+                has_nan |= IsNaNValue(*cur_value);
+                if (Comparator::CompareNonNaNValues(*cur_value, best)) {
                   best = *cur_value;
                   top_idx = cur_value - input_data;
+                }
+              }
+
+              if (has_nan) {
+                cur_value = input_data + cur_idx;
+                best = *cur_value;
+                top_idx = cur_idx;
+                for (int64_t l = 1; l < num_blocks; ++l) {
+                  cur_value += block_slice;
+                  if (comparer.CompareValueOnly(*cur_value, best)) {
+                    best = *cur_value;
+                    top_idx = cur_value - input_data;
+                  }
                 }
               }
 
@@ -353,7 +414,7 @@ static Status TopKImpl(OpKernelContext* p_op_kernel_context, const Tensor* input
   }
 
   // no-op - no output buffers to fill - return silently
-  if (k == 0) {
+  if (k == 0 || output_shape.Size() == 0) {
     return Status::OK();
   }
 
@@ -398,7 +459,7 @@ Status GetTopK(const Tensor* input, const int axis, const unsigned k, bool large
   output_indices = Tensor(DataTypeImpl::GetType<int64_t>(), output_shape, allocator);
 
   // no-op - no output buffers to fill - return silently
-  if (k == 0) {
+  if (k == 0 || output_shape.Size() == 0) {
     return Status::OK();
   }
 
@@ -514,7 +575,7 @@ Status TopK<10, double>::Compute(OpKernelContext* p_op_kernel_context) const {
   return ComputeImplOpset1011<double>(p_op_kernel_context, axis_, true, true);
 }
 
-// Opset ver - 11
+// Opset ver since 11 - construction
 
 static void TopkOpset11ConstructorCommon(const OpKernelInfo& op_kernel_info,
                                          int& axis, bool& largest, bool& sorted) {
@@ -531,46 +592,34 @@ static void TopkOpset11ConstructorCommon(const OpKernelInfo& op_kernel_info,
   sorted = sorted_temp == 1 ? true : false;
 }
 
-template <>
-TopK<11, float>::TopK(const OpKernelInfo& op_kernel_info) : OpKernel(op_kernel_info) {
-  TopkOpset11ConstructorCommon(op_kernel_info, axis_, largest_, sorted_);
-}
+// Macro to generate template specializations for modern opsets (11+)
+#define TOPK_MODERN_OPSET_SPECIALIZATIONS(OPSET, TYPE)                                     \
+  template <>                                                                              \
+  TopK<OPSET, TYPE>::TopK(const OpKernelInfo& op_kernel_info) : OpKernel(op_kernel_info) { \
+    TopkOpset11ConstructorCommon(op_kernel_info, axis_, largest_, sorted_);                \
+  }                                                                                        \
+  template <>                                                                              \
+  Status TopK<OPSET, TYPE>::Compute(OpKernelContext* p_op_kernel_context) const {          \
+    return ComputeImplOpset1011<TYPE>(p_op_kernel_context, axis_, largest_, sorted_);      \
+  }
 
-template <>
-TopK<11, double>::TopK(const OpKernelInfo& op_kernel_info) : OpKernel(op_kernel_info) {
-  TopkOpset11ConstructorCommon(op_kernel_info, axis_, largest_, sorted_);
-}
+// Generate specializations for opset 11-23 (used by versioned kernel 11-23)
+TOPK_MODERN_OPSET_SPECIALIZATIONS(23, float);
+TOPK_MODERN_OPSET_SPECIALIZATIONS(23, double);
+TOPK_MODERN_OPSET_SPECIALIZATIONS(23, int32_t);
+TOPK_MODERN_OPSET_SPECIALIZATIONS(23, int64_t);
+TOPK_MODERN_OPSET_SPECIALIZATIONS(23, int8_t);
+TOPK_MODERN_OPSET_SPECIALIZATIONS(23, int16_t);
+TOPK_MODERN_OPSET_SPECIALIZATIONS(23, uint8_t);
 
-template <>
-TopK<11, int32_t>::TopK(const OpKernelInfo& op_kernel_info) : OpKernel(op_kernel_info) {
-  TopkOpset11ConstructorCommon(op_kernel_info, axis_, largest_, sorted_);
-}
-
-template <>
-TopK<11, int64_t>::TopK(const OpKernelInfo& op_kernel_info) : OpKernel(op_kernel_info) {
-  TopkOpset11ConstructorCommon(op_kernel_info, axis_, largest_, sorted_);
-}
-
-// Opset ver - 11
-template <>
-Status TopK<11, float>::Compute(OpKernelContext* p_op_kernel_context) const {
-  return ComputeImplOpset1011<float>(p_op_kernel_context, axis_, largest_, sorted_);
-}
-
-template <>
-Status TopK<11, double>::Compute(OpKernelContext* p_op_kernel_context) const {
-  return ComputeImplOpset1011<double>(p_op_kernel_context, axis_, largest_, sorted_);
-}
-
-template <>
-Status TopK<11, int32_t>::Compute(OpKernelContext* p_op_kernel_context) const {
-  return ComputeImplOpset1011<int32_t>(p_op_kernel_context, axis_, largest_, sorted_);
-}
-
-template <>
-Status TopK<11, int64_t>::Compute(OpKernelContext* p_op_kernel_context) const {
-  return ComputeImplOpset1011<int64_t>(p_op_kernel_context, axis_, largest_, sorted_);
-}
+// Generate specializations for opset 24 (used by current kernel 24+)
+TOPK_MODERN_OPSET_SPECIALIZATIONS(24, float);
+TOPK_MODERN_OPSET_SPECIALIZATIONS(24, double);
+TOPK_MODERN_OPSET_SPECIALIZATIONS(24, int32_t);
+TOPK_MODERN_OPSET_SPECIALIZATIONS(24, int64_t);
+TOPK_MODERN_OPSET_SPECIALIZATIONS(24, int8_t);
+TOPK_MODERN_OPSET_SPECIALIZATIONS(24, int16_t);
+TOPK_MODERN_OPSET_SPECIALIZATIONS(24, uint8_t);
 
 // Register necessary kernels
 // spec https://github.com/onnx/onnx/blob/main/docs/Operators.md#TopK
@@ -596,9 +645,20 @@ REGISTER_TOPK_VERSIONED_TYPED_KERNEL(1, 9, double);
 REGISTER_TOPK_VERSIONED_TYPED_KERNEL(10, 10, float);
 REGISTER_TOPK_VERSIONED_TYPED_KERNEL(10, 10, double);
 
-REGISTER_TOPK_TYPED_KERNEL(11, float);
-REGISTER_TOPK_TYPED_KERNEL(11, double);
-REGISTER_TOPK_TYPED_KERNEL(11, int64_t);
-REGISTER_TOPK_TYPED_KERNEL(11, int32_t);
+REGISTER_TOPK_VERSIONED_TYPED_KERNEL(11, 23, float);
+REGISTER_TOPK_VERSIONED_TYPED_KERNEL(11, 23, double);
+REGISTER_TOPK_VERSIONED_TYPED_KERNEL(11, 23, int64_t);
+REGISTER_TOPK_VERSIONED_TYPED_KERNEL(11, 23, int32_t);
+REGISTER_TOPK_VERSIONED_TYPED_KERNEL(11, 23, int8_t);
+REGISTER_TOPK_VERSIONED_TYPED_KERNEL(11, 23, int16_t);
+REGISTER_TOPK_VERSIONED_TYPED_KERNEL(11, 23, uint8_t);
+
+REGISTER_TOPK_TYPED_KERNEL(24, float);
+REGISTER_TOPK_TYPED_KERNEL(24, double);
+REGISTER_TOPK_TYPED_KERNEL(24, int64_t);
+REGISTER_TOPK_TYPED_KERNEL(24, int32_t);
+REGISTER_TOPK_TYPED_KERNEL(24, int8_t);
+REGISTER_TOPK_TYPED_KERNEL(24, int16_t);
+REGISTER_TOPK_TYPED_KERNEL(24, uint8_t);
 
 }  // namespace onnxruntime

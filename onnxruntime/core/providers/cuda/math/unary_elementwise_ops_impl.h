@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 #include "core/providers/cuda/shared_inc/cuda_utils.h"
-#include "core/framework/float8.h"
+#include "core/common/float8.h"
 #include <cuda_runtime.h>
 
 namespace onnxruntime {
@@ -29,6 +29,7 @@ namespace cuda {
   UNARY_OP_NAME_EXPR(Log, _Log(a))         \
   UNARY_OP_NAME_EXPR(Erf, _Erf(a))         \
   UNARY_OP_NAME_EXPR(Not, !a)              \
+  UNARY_OP_NAME_EXPR(BitwiseNot, ~a)       \
   UNARY_OP_NAME_EXPR(Round, _Round(a))     \
   UNARY_OP_NAME_EXPR(Sin, _Sin(a))         \
   UNARY_OP_NAME_EXPR(Cos, _Cos(a))         \

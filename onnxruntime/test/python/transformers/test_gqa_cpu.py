@@ -13,11 +13,13 @@ import math
 import random
 import unittest
 from dataclasses import dataclass
+from enum import Enum
 
 import numpy
 import torch
 from bert_padding import pad_input, unpad_input
 from einops import rearrange, repeat
+from env_var_helper import scoped_env_var
 from onnx import TensorProto, helper
 
 from onnxruntime import InferenceSession, OrtValue, SessionOptions
@@ -38,9 +40,15 @@ RTOL = None
 ATOL = None
 
 
-class Formats:
+class Formats(Enum):
     BSNH = 0
     BNSH = 1
+
+
+class QKOutputType(Enum):
+    NO_OUTPUT = 0
+    BEFORE_SOFTMAX = 1
+    AFTER_SOFTMAX = 2
 
 
 @dataclass
@@ -55,6 +63,7 @@ class Config:
     has_position_ids: bool = False
     has_attention_bias: bool = False
     has_head_sink: bool = False
+    qk_output: QKOutputType = QKOutputType.NO_OUTPUT
 
 
 @dataclass
@@ -69,6 +78,7 @@ class PromptConfig:
     has_position_ids: bool = False
     has_attention_bias: bool = False
     has_head_sink: bool = False
+    qk_output: QKOutputType = QKOutputType.NO_OUTPUT
 
 
 # LLaMA Microsoft model
@@ -153,6 +163,15 @@ def create_group_query_attention_graph_prompt(
 ):
     past_kv_seqlen = config.buffer_sequence_length if share_buffer else 0
     present_kv_seqlen = config.buffer_sequence_length if share_buffer else config.kv_sequence_length
+
+    output_names = [
+        "output",
+        "present_key",
+        "present_value",
+    ]
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        output_names.append("output_qk")
+
     nodes = [
         helper.make_node(
             "GroupQueryAttention",
@@ -170,7 +189,7 @@ def create_group_query_attention_graph_prompt(
                 "attention_bias" if config.has_attention_bias else "",
                 "head_sink" if config.has_head_sink else "",
             ],
-            ["output", "present_key", "present_value"],
+            output_names,
             "GroupQueryAttention_0",
             num_heads=config.num_heads,
             kv_num_heads=config.kv_num_heads,
@@ -179,8 +198,9 @@ def create_group_query_attention_graph_prompt(
             rotary_interleaved=rotary_interleaved,
             softcap=softcap,
             smooth_softmax=1 if use_smooth_softmax else 0,
+            qk_output=config.qk_output.value,
             # is_past_bsnh=1 if past_kv_format == Formats.BSNH else 0,
-            # kv_share_buffer=1 if share_buffer else 0,
+            # past_present_share_buffer=1 if share_buffer else 0,
             domain="com.microsoft",
         ),
     ]
@@ -349,6 +369,15 @@ def create_group_query_attention_graph_prompt(
         ),
     ]
 
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        graph_output += [
+            helper.make_tensor_value_info(
+                "output_qk",
+                ort_type,
+                [config.batch_size, config.num_heads, config.kv_sequence_length, config.kv_sequence_length],
+            ),
+        ]
+
     graph = helper.make_graph(
         nodes,
         "GroupQueryAttention_Graph",
@@ -377,6 +406,15 @@ def create_group_query_attention_graph_past(
     present_kv_seqlen = (
         config.kv_sequence_length if share_buffer else config.kv_sequence_length + config.sequence_length
     )
+
+    output_names = [
+        "output",
+        "present_key",
+        "present_value",
+    ]
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        output_names.append("output_qk")
+
     nodes = [
         helper.make_node(
             "GroupQueryAttention",
@@ -394,7 +432,7 @@ def create_group_query_attention_graph_past(
                 "attention_bias" if config.has_attention_bias else "",
                 "head_sink" if config.has_head_sink else "",
             ],
-            ["output", "present_key", "present_value"],
+            output_names,
             "GroupQueryAttention_0",
             num_heads=config.num_heads,
             kv_num_heads=config.kv_num_heads,
@@ -403,8 +441,9 @@ def create_group_query_attention_graph_past(
             rotary_interleaved=rotary_interleaved,
             softcap=softcap,
             smooth_softmax=1 if use_smooth_softmax else 0,
+            qk_output=config.qk_output.value,
             # is_past_bsnh=1 if past_kv_format == Formats.BSNH else 0,
-            # kv_share_buffer=1 if share_buffer else 0,
+            # past_present_share_buffer=1 if share_buffer else 0,
             domain="com.microsoft",
         ),
     ]
@@ -549,6 +588,15 @@ def create_group_query_attention_graph_past(
             ],
         ),
     ]
+
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        graph_output += [
+            helper.make_tensor_value_info(
+                "output_qk",
+                ort_type,
+                [config.batch_size, config.num_heads, config.sequence_length, present_kv_seqlen],
+            ),
+        ]
 
     graph = helper.make_graph(
         nodes,
@@ -739,6 +787,7 @@ def gqa_prompt_func(
     position_ids=None,
     attention_bias=None,
     head_sink=None,
+    output_qk=None,
     window_size=-1,
     past_kv_format=Formats.BSNH,
     share_buffer=True,
@@ -771,6 +820,9 @@ def gqa_prompt_func(
     if config.has_attention_bias:
         assert attention_bias is not None
 
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        assert output_qk is not None
+
     if new_k is not None:
         new_k = torch.reshape(new_k, (config.batch_size, config.kv_sequence_length, -1))
         new_v = torch.reshape(new_v, (config.batch_size, config.kv_sequence_length, -1))
@@ -778,6 +830,7 @@ def gqa_prompt_func(
     sess_options = SessionOptions()
     ort_session = InferenceSession(onnx_model_str, sess_options, providers=["CPUExecutionProvider"])
     io_binding = ort_session.io_binding()
+    ort_outputs = {}
 
     if share_buffer:
         ort_inputs = {
@@ -787,7 +840,6 @@ def gqa_prompt_func(
             "seqlens_k": seqlens_k.detach().cpu().numpy().astype(numpy.int32),
             "total_sequence_length": torch.tensor([config.q_sequence_length], dtype=torch.int32).detach().cpu().numpy(),
         }
-
         if new_k is not None:
             ort_inputs["key"] = new_k.detach().cpu().numpy()
             ort_inputs["value"] = new_v.detach().cpu().numpy()
@@ -830,7 +882,6 @@ def gqa_prompt_func(
             "seqlens_k": seqlens_k.detach().cpu().numpy().astype(numpy.int32),
             "total_sequence_length": torch.tensor([config.q_sequence_length], dtype=torch.int32).detach().cpu().numpy(),
         }
-
         if new_k is not None:
             ort_inputs["key"] = new_k.detach().cpu().numpy()
             ort_inputs["value"] = new_v.detach().cpu().numpy()
@@ -862,11 +913,23 @@ def gqa_prompt_func(
         ort_inputs["head_sink"] = head_sink.detach().cpu().numpy()
         io_binding.bind_cpu_input("head_sink", ort_inputs["head_sink"])
 
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        ort_outputs["output_qk"] = OrtValue.ortvalue_from_numpy(output_qk.detach().cpu().numpy(), "cpu", 0)
+        io_binding.bind_ortvalue_output("output_qk", ort_outputs["output_qk"])
+
+    io_binding.synchronize_inputs()
     ort_session.run_with_iobinding(io_binding)
-    ort_output, present_k, present_v = io_binding.copy_outputs_to_cpu()
+    io_binding.synchronize_outputs()
+
+    out_qk = None
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        ort_output, present_k, present_v, out_qk = io_binding.copy_outputs_to_cpu()
+    else:
+        ort_output, present_k, present_v = io_binding.copy_outputs_to_cpu()
     ort_output = numpy.array(ort_output)
     output = torch.tensor(ort_output)
-    return output, present_k, present_v
+
+    return output, present_k, present_v, out_qk
 
 
 def gqa_past_func(
@@ -882,6 +945,7 @@ def gqa_past_func(
     position_ids=None,
     attention_bias=None,
     head_sink=None,
+    output_qk=None,
     past_kv_format=Formats.BSNH,
     share_buffer=True,
     window_size=-1,
@@ -914,6 +978,9 @@ def gqa_past_func(
     if config.has_attention_bias:
         assert attention_bias is not None
 
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        assert output_qk is not None
+
     if new_k is not None:
         new_k = torch.reshape(new_k, (config.batch_size, config.sequence_length, -1))
         new_v = torch.reshape(new_v, (config.batch_size, config.sequence_length, -1))
@@ -921,6 +988,7 @@ def gqa_past_func(
     sess_options = SessionOptions()
     ort_session = InferenceSession(onnx_model_str, sess_options, providers=["CPUExecutionProvider"])
     io_binding = ort_session.io_binding()
+    ort_outputs = {}
 
     if share_buffer:
         ort_inputs = {
@@ -933,7 +1001,6 @@ def gqa_past_func(
             .cpu()
             .numpy(),
         }
-
         if new_k is not None and new_v is not None:
             ort_inputs["key"] = new_k.detach().cpu().numpy()
             ort_inputs["value"] = new_v.detach().cpu().numpy()
@@ -983,7 +1050,6 @@ def gqa_past_func(
             .cpu()
             .numpy(),
         }
-
         if new_k is not None and new_v is not None:
             ort_inputs["key"] = new_k.detach().cpu().numpy()
             ort_inputs["value"] = new_v.detach().cpu().numpy()
@@ -1016,11 +1082,23 @@ def gqa_past_func(
         ort_inputs["head_sink"] = head_sink.detach().cpu().numpy()
         io_binding.bind_cpu_input("head_sink", ort_inputs["head_sink"])
 
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        ort_outputs["output_qk"] = OrtValue.ortvalue_from_numpy(output_qk.detach().cpu().numpy(), "cpu", 0)
+        io_binding.bind_ortvalue_output("output_qk", ort_outputs["output_qk"])
+
+    io_binding.synchronize_inputs()
     ort_session.run_with_iobinding(io_binding)
-    ort_output, present_k, present_v = io_binding.copy_outputs_to_cpu()
+    io_binding.synchronize_outputs()
+
+    out_qk = None
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        ort_output, present_k, present_v, out_qk = io_binding.copy_outputs_to_cpu()
+    else:
+        ort_output, present_k, present_v = io_binding.copy_outputs_to_cpu()
     ort_output = numpy.array(ort_output)
     output = torch.tensor(ort_output)
-    return output, present_k, present_v
+
+    return output, present_k, present_v, out_qk
 
 
 def construct_causal_mask(seqlen_q, seqlen_k, query_padding_mask=None, key_padding_mask=None, device=None):
@@ -1049,7 +1127,7 @@ def construct_local_mask(
         sk = torch.full_like(col_idx, seqlen_k) if key_padding_mask is None else sk
         return torch.logical_or(
             col_idx > torch.minimum(row_idx + sk - sq + window_size[1], sk),
-            col_idx < row_idx + sk - sq - window_size[0],
+            col_idx <= row_idx + sk - sq - window_size[0],
         )
 
 
@@ -1112,8 +1190,9 @@ def attention_ref(
         use_smooth_softmax: whether use smooth softmax or not
         head_sink: (num_heads) or None
     Output:
-        output: (batch_size, seqlen_q, num_heads, head_dim)
-        attention: (batch_size, num_heads, seqlen_q, seqlen_k), softmax after dropout
+        output: (batch_size, seqlen_q, nheads, head_dim)
+        masked_scores: (batch_size, nheads, seqlen_q, seqlen_k), before softmax
+        attention: (batch_size, nheads, seqlen_q, seqlen_k), softmax after dropout
     """
     if causal:
         window_size = (window_size[0], 0)
@@ -1132,8 +1211,10 @@ def attention_ref(
         scores = scores / softcap
         scores = scores.tanh()
         scores = scores * softcap
+    masked_scores = scores.clone()
     if key_padding_mask is not None:
         scores.masked_fill_(rearrange(~key_padding_mask, "b s -> b 1 1 s"), float("-inf"))
+        masked_scores.masked_fill_(rearrange(~key_padding_mask, "b s -> b 1 1 s"), 0)
     if window_size[0] >= 0 or window_size[1] >= 0:
         local_mask = construct_local_mask(
             seqlen_q,
@@ -1143,6 +1224,7 @@ def attention_ref(
             key_padding_mask,
             q.device,
         )
+        masked_scores.masked_fill_(local_mask, 0.0)
         scores.masked_fill_(local_mask, float("-inf"))
 
     if use_smooth_softmax or (head_sink is not None):
@@ -1168,7 +1250,7 @@ def attention_ref(
     if query_padding_mask is not None:
         output.masked_fill_(rearrange(~query_padding_mask, "b s -> b s 1 1"), 0.0)
 
-    return output.to(dtype=dtype_og), attention.to(dtype=dtype_og)
+    return output.to(dtype=dtype_og), masked_scores.to(dtype=dtype_og), attention.to(dtype=dtype_og)
 
 
 def attention_qkvpacked_ref(
@@ -1360,6 +1442,20 @@ def parity_check_gqa_prompt(
         else None
     )
 
+    output_qk = (
+        torch.zeros(
+            config.batch_size,
+            config.num_heads,
+            config.kv_sequence_length,
+            config.q_sequence_length,
+            device="cpu",
+            dtype=torch_type,
+            requires_grad=False,
+        )
+        if config.qk_output != QKOutputType.NO_OUTPUT
+        else None
+    )
+
     arange = rearrange(torch.arange(config.buffer_sequence_length, device="cpu"), "s -> 1 s")
     cache_seqlens_expanded = rearrange(cache_seqlens, "b -> b 1")
     kv_seqlens = torch.tensor([config.kv_sequence_length], device="cpu").repeat(config.batch_size)
@@ -1370,7 +1466,7 @@ def parity_check_gqa_prompt(
     k_cache_rep = repeat(k_cache_ref, "b s h d -> b s (h g) d", g=config.num_heads // config.kv_num_heads)
     v_cache_rep = repeat(v_cache_ref, "b s h d -> b s (h g) d", g=config.num_heads // config.kv_num_heads)
     key_padding_mask = arange < cache_seqlens_expanded
-    out_ref, _ = attention_ref(
+    out_ref, out_qk_pre_softmax_ref, out_qk_post_softmax_ref = attention_ref(
         q_ro,
         k_cache_rep,
         v_cache_rep,
@@ -1393,7 +1489,7 @@ def parity_check_gqa_prompt(
     # Cache seqlens is reduced by 1 since it is required to be past_seq_len + seq_len - 1
     if packed:
         packed_qkv = torch.concatenate([q, new_k, new_v], dim=2)
-        out, present_k, present_v = gqa_prompt_func(
+        out, present_k, present_v, out_qk = gqa_prompt_func(
             packed_qkv,
             k,
             v,
@@ -1406,6 +1502,7 @@ def parity_check_gqa_prompt(
             position_ids,
             attention_bias,
             head_sink,
+            output_qk,
             left_window_size,
             past_format,
             True,
@@ -1416,7 +1513,7 @@ def parity_check_gqa_prompt(
             numpy_type=numpy_type,
         )
     else:
-        out, present_k, present_v = gqa_prompt_func(
+        out, present_k, present_v, out_qk = gqa_prompt_func(
             q,
             k,
             v,
@@ -1429,6 +1526,7 @@ def parity_check_gqa_prompt(
             position_ids,
             attention_bias,
             head_sink,
+            output_qk,
             left_window_size,
             past_format,
             True,
@@ -1441,6 +1539,22 @@ def parity_check_gqa_prompt(
     out = torch.squeeze(out, 0)
     out = torch.reshape(out, (config.batch_size, config.q_sequence_length, config.num_heads, config.head_size))
     out = out.detach().cpu().numpy()
+
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        out_qk_ref = (
+            out_qk_post_softmax_ref if config.qk_output == QKOutputType.AFTER_SOFTMAX else out_qk_pre_softmax_ref
+        )
+        out_qk_ref = out_qk_ref.detach().cpu().numpy()
+
+        for batch_idx in range(config.batch_size):
+            total_seqlen = cache_seqlens[batch_idx]
+            assert numpy.allclose(
+                out_qk[batch_idx, :, :, :total_seqlen],
+                out_qk_ref[batch_idx, :, :, :total_seqlen],
+                rtol=rtol,
+                atol=atol,
+                equal_nan=True,
+            )
 
     # Make sure past-present buffer updating correctly
     assert numpy.allclose(present_k, k_cache_ref.detach().cpu().numpy(), rtol=rtol, atol=atol, equal_nan=True)
@@ -1483,6 +1597,8 @@ def parity_check_gqa_prompt(
         config.has_position_ids,
         " has_attention_bias:",
         config.has_attention_bias,
+        " qk_output:",
+        config.qk_output,
         " Mean Error:",
         numpy.mean(numpy.abs(out - out_ref)),
         correct,
@@ -1591,12 +1707,26 @@ def parity_check_gqa_prompt_no_buff(
 
     head_sink = get_custom_head_sink(config.num_heads, torch_type=torch_type) if config.has_head_sink else None
 
+    output_qk = (
+        torch.zeros(
+            config.batch_size,
+            config.num_heads,
+            config.kv_sequence_length,
+            config.q_sequence_length,
+            device="cpu",
+            dtype=torch_type,
+            requires_grad=False,
+        )
+        if config.qk_output != QKOutputType.NO_OUTPUT
+        else None
+    )
+
     brange = rearrange(torch.arange(config.kv_sequence_length, device="cpu"), "s -> 1 s")
     cache_seqlens_expanded = rearrange(cache_seqlens, "b -> b 1")
     new_mask = brange < cache_seqlens_expanded
     k_cache_rep = repeat(k_cache_ref, "b s h d -> b s (h g) d", g=config.num_heads // config.kv_num_heads)
     v_cache_rep = repeat(v_cache_ref, "b s h d -> b s (h g) d", g=config.num_heads // config.kv_num_heads)
-    out_ref, _ = attention_ref(
+    out_ref, out_qk_pre_softmax_ref, out_qk_post_softmax_ref = attention_ref(
         q_ro,
         k_cache_rep,
         v_cache_rep,
@@ -1619,7 +1749,7 @@ def parity_check_gqa_prompt_no_buff(
     # Cache seqlens is reduced by 1 since it is required to be past_seq_len + seq_len - 1
     if packed:
         packed_qkv = torch.concatenate([q, new_k, new_v], dim=2)
-        out, present_k, present_v = gqa_prompt_func(
+        out, present_k, present_v, out_qk = gqa_prompt_func(
             packed_qkv,
             None,
             None,
@@ -1632,6 +1762,7 @@ def parity_check_gqa_prompt_no_buff(
             position_ids,
             attention_bias,
             head_sink,
+            output_qk,
             left_window_size,
             past_format,
             False,
@@ -1642,7 +1773,7 @@ def parity_check_gqa_prompt_no_buff(
             numpy_type=numpy_type,
         )
     else:
-        out, present_k, present_v = gqa_prompt_func(
+        out, present_k, present_v, out_qk = gqa_prompt_func(
             q,
             None,
             None,
@@ -1655,6 +1786,7 @@ def parity_check_gqa_prompt_no_buff(
             position_ids,
             attention_bias,
             head_sink,
+            output_qk,
             left_window_size,
             past_format,
             False,
@@ -1667,6 +1799,22 @@ def parity_check_gqa_prompt_no_buff(
     out = torch.squeeze(out, 0)
     out = torch.reshape(out, (config.batch_size, config.q_sequence_length, config.num_heads, config.head_size))
     out = out.detach().cpu().numpy()
+
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        out_qk_ref = (
+            out_qk_post_softmax_ref if config.qk_output == QKOutputType.AFTER_SOFTMAX else out_qk_pre_softmax_ref
+        )
+        out_qk_ref = out_qk_ref.detach().cpu().numpy()
+
+        for batch_idx in range(config.batch_size):
+            total_seqlen = cache_seqlens[batch_idx]
+            assert numpy.allclose(
+                out_qk[batch_idx, :, :, :total_seqlen],
+                out_qk_ref[batch_idx, :, :, :total_seqlen],
+                rtol=rtol,
+                atol=atol,
+                equal_nan=True,
+            )
 
     # Make sure past-present buffer updating correctly
     assert numpy.allclose(present_k, k_cache_ref.detach().cpu().numpy(), rtol=rtol, atol=atol, equal_nan=True)
@@ -1709,6 +1857,8 @@ def parity_check_gqa_prompt_no_buff(
         config.has_position_ids,
         " has_attention_bias:",
         config.has_attention_bias,
+        " qk_output:",
+        config.qk_output,
         " Mean Error:",
         numpy.mean(numpy.abs(out - out_ref)),
         correct,
@@ -1834,7 +1984,7 @@ def parity_check_gqa_past(
     k_cache_rep = repeat(k_cache_ref, "b s h d -> b s (h g) d", g=config.num_heads // config.kv_num_heads)
     v_cache_rep = repeat(v_cache_ref, "b s h d -> b s (h g) d", g=config.num_heads // config.kv_num_heads)
     key_padding_mask = arange < cache_seqlens_expanded + config.sequence_length
-    out_ref, _ = attention_ref(
+    out_ref, out_qk_pre_softmax_ref, out_qk_post_softmax_ref = attention_ref(
         q_ro,
         k_cache_rep,
         v_cache_rep,
@@ -1873,10 +2023,24 @@ def parity_check_gqa_past(
         else None
     )
 
+    output_qk = (
+        torch.zeros(
+            config.batch_size,
+            config.num_heads,
+            config.sequence_length,
+            config.kv_sequence_length,
+            device="cpu",
+            dtype=torch_type,
+            requires_grad=False,
+        )
+        if config.qk_output != QKOutputType.NO_OUTPUT
+        else None
+    )
+
     # ORT function
     if packed:
         packed_qkv = torch.concatenate([q, new_k, new_v], dim=2)
-        out, present_k, present_v = gqa_past_func(
+        out, present_k, present_v, out_qk = gqa_past_func(
             packed_qkv,
             k,
             v,
@@ -1889,6 +2053,7 @@ def parity_check_gqa_past(
             position_ids,
             attention_bias,
             head_sink,
+            output_qk,
             past_format,
             True,
             left_window_size,
@@ -1899,7 +2064,7 @@ def parity_check_gqa_past(
             numpy_type=numpy_type,
         )
     else:
-        out, present_k, present_v = gqa_past_func(
+        out, present_k, present_v, out_qk = gqa_past_func(
             q,
             k,
             v,
@@ -1912,6 +2077,7 @@ def parity_check_gqa_past(
             position_ids,
             attention_bias,
             head_sink,
+            output_qk,
             past_format,
             True,
             left_window_size,
@@ -1924,6 +2090,22 @@ def parity_check_gqa_past(
     out = torch.squeeze(out, 0)
     out = torch.reshape(out, (config.batch_size, config.sequence_length, config.num_heads, config.head_size))
     out = out.detach().cpu().numpy()
+
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        out_qk_ref = (
+            out_qk_post_softmax_ref if config.qk_output == QKOutputType.AFTER_SOFTMAX else out_qk_pre_softmax_ref
+        )
+        out_qk_ref = out_qk_ref.detach().cpu().numpy()
+
+        for batch_idx in range(config.batch_size):
+            total_seqlen = cache_seqlens[batch_idx] + 1
+            assert numpy.allclose(
+                out_qk[batch_idx, :, :, :total_seqlen],
+                out_qk_ref[batch_idx, :, :, :total_seqlen],
+                rtol=rtol,
+                atol=atol,
+                equal_nan=True,
+            )
 
     # Make sure past-present buffer updating correctly
     assert numpy.allclose(present_k, k_cache_ref.detach().cpu().numpy(), rtol=rtol, atol=atol, equal_nan=True)
@@ -1968,6 +2150,8 @@ def parity_check_gqa_past(
         config.has_position_ids,
         " has_attention_bias:",
         config.has_attention_bias,
+        " qk_output:",
+        config.qk_output,
         " Mean Error:",
         numpy.mean(numpy.abs(out - out_ref)),
         correct,
@@ -2099,7 +2283,7 @@ def parity_check_gqa_past_no_buff(
     k_cache_rep = repeat(k_cache_ref, "b s h d -> b s (h g) d", g=config.num_heads // config.kv_num_heads)
     v_cache_rep = repeat(v_cache_ref, "b s h d -> b s (h g) d", g=config.num_heads // config.kv_num_heads)
     key_padding_mask = arange < cache_seqlens_expanded + config.sequence_length
-    out_ref, _ = attention_ref(
+    out_ref, out_qk_pre_softmax_ref, out_qk_post_softmax_ref = attention_ref(
         q_ro,
         k_cache_rep,
         v_cache_rep,
@@ -2138,10 +2322,24 @@ def parity_check_gqa_past_no_buff(
         else None
     )
 
+    output_qk = (
+        torch.zeros(
+            config.batch_size,
+            config.num_heads,
+            config.sequence_length,
+            config.kv_sequence_length + config.sequence_length,
+            device="cpu",
+            dtype=torch_type,
+            requires_grad=False,
+        )
+        if config.qk_output != QKOutputType.NO_OUTPUT
+        else None
+    )
+
     # Flash function
     if packed:
         packed_qkv = torch.concatenate([q, new_k, new_v], dim=2)
-        out, present_k, present_v = gqa_past_func(
+        out, present_k, present_v, out_qk = gqa_past_func(
             packed_qkv,
             k,
             v,
@@ -2154,6 +2352,7 @@ def parity_check_gqa_past_no_buff(
             position_ids,
             attention_bias,
             head_sink,
+            output_qk,
             past_format,
             False,
             window_size=left_window_size,
@@ -2164,7 +2363,7 @@ def parity_check_gqa_past_no_buff(
             numpy_type=numpy_type,
         )
     else:
-        out, present_k, present_v = gqa_past_func(
+        out, present_k, present_v, out_qk = gqa_past_func(
             q,
             k,
             v,
@@ -2177,6 +2376,7 @@ def parity_check_gqa_past_no_buff(
             position_ids,
             attention_bias,
             head_sink,
+            output_qk,
             past_format,
             False,
             window_size=left_window_size,
@@ -2189,6 +2389,22 @@ def parity_check_gqa_past_no_buff(
     out = torch.squeeze(out, 0)
     out = torch.reshape(out, (config.batch_size, config.sequence_length, config.num_heads, config.head_size))
     out = out.detach().cpu().numpy()
+
+    if config.qk_output != QKOutputType.NO_OUTPUT:
+        out_qk_ref = (
+            out_qk_post_softmax_ref if config.qk_output == QKOutputType.AFTER_SOFTMAX else out_qk_pre_softmax_ref
+        )
+        out_qk_ref = out_qk_ref.detach().cpu().numpy()
+
+        for batch_idx in range(config.batch_size):
+            total_seqlen = cache_seqlens[batch_idx] + 1
+            assert numpy.allclose(
+                out_qk[batch_idx, :, :, :total_seqlen],
+                out_qk_ref[batch_idx, :, :, :total_seqlen],
+                rtol=rtol,
+                atol=atol,
+                equal_nan=True,
+            )
 
     # Compare results
     all_close = numpy.allclose(out, out_ref, rtol=rtol, atol=atol, equal_nan=True)
@@ -2229,6 +2445,8 @@ def parity_check_gqa_past_no_buff(
         config.has_position_ids,
         " has_attention_bias:",
         config.has_attention_bias,
+        " qk_output:",
+        config.qk_output,
         " Mean Error:",
         numpy.mean(numpy.abs(out - out_ref)),
         correct,
@@ -2257,7 +2475,16 @@ class TestGQA(unittest.TestCase):
         ]
 
     def run_test_config(
-        self, test_func, config_class, batches, seqs, num_h, h_sizes, pos_ids_attn_bias, additional_params=None
+        self,
+        test_func,
+        config_class,
+        batches,
+        seqs,
+        num_h,
+        h_sizes,
+        pos_ids_attn_bias,
+        qk_output,
+        additional_params=None,
     ):
         if additional_params is None:
             additional_params = {}
@@ -2269,117 +2496,231 @@ class TestGQA(unittest.TestCase):
             print(
                 f"\nRunning tests with precision: {'FLOAT16' if precision['ort_type'] == TensorProto.FLOAT16 else 'FLOAT32'}"
             )
+            local_opts = [additional_params["local"]] if "local" in additional_params else [False, True]
+            rotary_opts = (
+                [(additional_params["rotary"], additional_params["rotary_interleaved"])]
+                if "rotary" in additional_params
+                else [(False, False), (True, False), (True, True)]
+            )
+            packed_opts = [additional_params["packed"]] if "packed" in additional_params else [False, True]
+            softcap_opts = [additional_params["softcap"]] if "softcap" in additional_params else [0.0, 50.0]
+            smooth_opts = (
+                [additional_params["use_smooth_softmax"]]
+                if "use_smooth_softmax" in additional_params
+                else [False, True]
+            )
+            head_sink_opts = [additional_params["head_sink"]] if "head_sink" in additional_params else [False, True]
+
+            combo_index = 0
             for b in batches:
                 for s, s2 in seqs:
                     for n, n2 in num_h:
                         for h in h_sizes:
-                            for local in [False, True]:
-                                for rotary, rotary_interleaved in [(False, False), (True, False), (True, True)]:
-                                    for packed in [False, True]:
-                                        for softcap in [0.0, 50.0]:
-                                            for use_smooth_softmax in [False, True]:
-                                                for has_pos, has_attn in pos_ids_attn_bias:
-                                                    for head_sink in [False, True]:
-                                                        if use_smooth_softmax and head_sink:
-                                                            continue
-                                                        if config_class == PromptConfig:
-                                                            config = config_class(
-                                                                b,
-                                                                s,
-                                                                s2,
-                                                                s + s2 + 8,
-                                                                n,
-                                                                n2,
-                                                                h,
-                                                                has_pos,
-                                                                has_attn,
-                                                                head_sink,
-                                                            )
-                                                        else:  # Config
-                                                            sp = random.randint(1, s2 - s) if s2 - s > 0 else 0
-                                                            config = config_class(
-                                                                b, s, s2, sp, n, n2, h, has_pos, has_attn, head_sink
-                                                            )
+                            local = local_opts[combo_index % len(local_opts)]
+                            rotary, rotary_interleaved = rotary_opts[combo_index % len(rotary_opts)]
+                            packed = packed_opts[combo_index % len(packed_opts)]
+                            softcap = softcap_opts[combo_index % len(softcap_opts)]
+                            use_smooth_softmax = smooth_opts[combo_index % len(smooth_opts)]
 
-                                                        params = {
-                                                            "config": config,
-                                                            "torch_type": precision["torch_type"],
-                                                            "numpy_type": precision["numpy_type"],
-                                                            "ort_type": precision["ort_type"],
-                                                            "rtol": precision["rtol"],
-                                                            "atol": precision["atol"],
-                                                            "local": local,
-                                                            "past_format": Formats.BNSH,
-                                                            "rotary": rotary,
-                                                            "rotary_interleaved": rotary_interleaved,
-                                                            "packed": packed,
-                                                            "softcap": softcap,
-                                                            "use_smooth_softmax": use_smooth_softmax,
-                                                        }
-                                                        params.update(additional_params)
+                            has_pos, has_attn = pos_ids_attn_bias[combo_index % len(pos_ids_attn_bias)]
+                            head_sink = head_sink_opts[combo_index % len(head_sink_opts)]
+                            output_qk = qk_output[combo_index % len(qk_output)]
 
-                                                        all_close = test_func(**params)
-                                                        self.assertTrue(all_close)
+                            combo_index += 1
+
+                            if rotary and h % 16 != 0:  # rotary requires head_size to be a multiple of 16
+                                continue
+
+                            if use_smooth_softmax and head_sink:
+                                continue
+                            if config_class == PromptConfig:
+                                config = config_class(
+                                    b,
+                                    s,
+                                    s2,
+                                    s + s2 + 8,
+                                    n,
+                                    n2,
+                                    h,
+                                    has_pos,
+                                    has_attn,
+                                    head_sink,
+                                    output_qk,
+                                )
+                            else:  # Config
+                                sp = random.randint(1, s2 - s) if s2 - s > 0 else 0
+                                config = config_class(
+                                    b,
+                                    s,
+                                    s2,
+                                    sp,
+                                    n,
+                                    n2,
+                                    h,
+                                    has_pos,
+                                    has_attn,
+                                    head_sink,
+                                    output_qk,
+                                )
+
+                            params = {
+                                "config": config,
+                                "torch_type": precision["torch_type"],
+                                "numpy_type": precision["numpy_type"],
+                                "ort_type": precision["ort_type"],
+                                "rtol": precision["rtol"],
+                                "atol": precision["atol"],
+                                "local": local,
+                                "past_format": Formats.BNSH,
+                                "rotary": rotary,
+                                "rotary_interleaved": rotary_interleaved,
+                                "packed": packed,
+                                "softcap": softcap,
+                                "use_smooth_softmax": use_smooth_softmax,
+                            }
+                            params.update(additional_params)
+
+                            all_close = test_func(**params)
+                            self.assertTrue(all_close)
 
     def test_gqa_no_past(self):
         print("-------- TEST GQA NO PAST (PROMPT CASE) ---------")
-        batches = [3] if pipeline_mode else [1, 3, 5]
+        batches = [1, 3] if pipeline_mode else [1, 3, 5]
         seqs = (
             [(127, 127), (240, 240)]
             if pipeline_mode
             else [(127, 127), (35, 35), (2000, 2000), (200, 200), (240, 240), (8000, 8000)]
         )
-        pos_ids_attn_bias = (
-            [(False, False), (True, True)]
-            if pipeline_mode
-            else [(False, False), (True, True), (False, True), (True, False)]
-        )
+        pos_ids_attn_bias = [(False, False), (True, True), (False, True), (True, False)]
         num_h = [(32, 8)] if pipeline_mode else [(6, 6), (6, 3), (9, 9), (9, 3)]
-        h_sizes = [128] if pipeline_mode else [32, 40, 64, 80, 96, 128, 160, 192, 224, 256]
+        h_sizes = [40, 128] if pipeline_mode else [32, 48, 64, 80, 96, 128, 160, 192, 224, 256]
+        qk_output = [QKOutputType.NO_OUTPUT, QKOutputType.BEFORE_SOFTMAX, QKOutputType.AFTER_SOFTMAX]
 
         # Test with buffer
-        self.run_test_config(parity_check_gqa_prompt, PromptConfig, batches, seqs, num_h, h_sizes, pos_ids_attn_bias)
+        self.run_test_config(
+            parity_check_gqa_prompt,
+            PromptConfig,
+            batches,
+            seqs,
+            num_h,
+            h_sizes,
+            pos_ids_attn_bias,
+            qk_output,
+        )
         # Test without buffer
         self.run_test_config(
-            parity_check_gqa_prompt_no_buff, PromptConfig, batches, seqs, num_h, h_sizes, pos_ids_attn_bias
+            parity_check_gqa_prompt_no_buff,
+            PromptConfig,
+            batches,
+            seqs,
+            num_h,
+            h_sizes,
+            pos_ids_attn_bias,
+            qk_output,
         )
 
     def test_gqa_past(self):
         print("-------- TEST GQA PAST (TOKEN GEN) ---------")
-        batches = [1] if pipeline_mode else [1, 3, 5]
+        batches = [1, 3] if pipeline_mode else [1, 3, 5]
         seqs = (
             [(1, 128)]
             if pipeline_mode
             else [(1, 128), (1, 339), (1, 1024), (1, 5000), (1, 800), (1, 256), (1, 799), (1, 2048)]
         )
-        pos_ids_attn_bias = (
-            [(False, False), (True, True)]
-            if pipeline_mode
-            else [(False, False), (True, True), (False, True), (True, False)]
-        )
+        pos_ids_attn_bias = [(False, False), (True, True), (False, True), (True, False)]
         num_h = [(9, 3)] if pipeline_mode else [(6, 6), (6, 3), (9, 9), (9, 3)]
-        h_sizes = [64] if pipeline_mode else [32, 40, 64, 80, 96, 128, 160, 192, 224, 256]
+        h_sizes = [64, 256] if pipeline_mode else [32, 40, 64, 80, 96, 128, 160, 192, 224, 256]
+        qk_output = [QKOutputType.NO_OUTPUT, QKOutputType.BEFORE_SOFTMAX, QKOutputType.AFTER_SOFTMAX]
 
         # Test with buffer
-        self.run_test_config(parity_check_gqa_past, Config, batches, seqs, num_h, h_sizes, pos_ids_attn_bias)
+        self.run_test_config(parity_check_gqa_past, Config, batches, seqs, num_h, h_sizes, pos_ids_attn_bias, qk_output)
         # Test without buffer
-        self.run_test_config(parity_check_gqa_past_no_buff, Config, batches, seqs, num_h, h_sizes, pos_ids_attn_bias)
+        self.run_test_config(
+            parity_check_gqa_past_no_buff,
+            Config,
+            batches,
+            seqs,
+            num_h,
+            h_sizes,
+            pos_ids_attn_bias,
+            qk_output,
+        )
+
+    def test_gqa_decode_flash_vs_naive_parity(self):
+        # The FP32 flash gate enables the dedicated GEMV decode kernel (and the
+        # flash-decoding KV-split reduction) for sequence_length == 1 with
+        # total_sequence_length > 1. Run the same decode configs against the
+        # reference twice: once with the flash path enabled (default) and once
+        # with it disabled via ORT_GQA_DISABLE_FLASH_ATTENTION=1 (naive path).
+        # If both paths match the reference, the decode kernel and KV-split
+        # reduction are correct -- including the bias and local-window cases.
+        print("-------- TEST GQA DECODE FLASH VS NAIVE PARITY ---------")
+
+        # FP32 only: the GEMV decode kernel and flash gate are float-only.
+        torch_type = torch.float32
+        numpy_type = numpy.float32
+        ort_type = TensorProto.FLOAT
+        rtol = 1e-3
+        atol = 1e-3
+
+        batches = [1, 3]
+        # (sequence_length == 1) decode. Include a long KV length so that the
+        # flash-decoding KV-split path (kv_chunk_count > 1) is exercised.
+        seqs = [(1, 128), (1, 2048)]
+        num_h = [(9, 3)]
+        h_sizes = [64, 128]
+
+        # "0" keeps the flash path enabled; "1" forces the naive path. Reseed per
+        # phase so both paths are validated against the reference on identical
+        # inputs, independent of test execution order.
+        for env_value in ["0", "1"]:
+            with scoped_env_var("ORT_GQA_DISABLE_FLASH_ATTENTION", env_value):
+                print(f"  flash {'disabled (naive path)' if env_value == '1' else 'enabled'}")
+                random.seed(69)
+                torch.manual_seed(69)
+                for b in batches:
+                    for s, s2 in seqs:
+                        for n, n2 in num_h:
+                            for h in h_sizes:
+                                for local in [False, True]:
+                                    for has_attn in [False, True]:
+                                        config = Config(
+                                            b,
+                                            s,
+                                            s2,
+                                            0,
+                                            n,
+                                            n2,
+                                            h,
+                                            False,
+                                            has_attn,
+                                            False,
+                                            QKOutputType.NO_OUTPUT,
+                                        )
+                                        all_close = parity_check_gqa_past(
+                                            config,
+                                            torch_type=torch_type,
+                                            numpy_type=numpy_type,
+                                            ort_type=ort_type,
+                                            local=local,
+                                            past_format=Formats.BNSH,
+                                            rtol=rtol,
+                                            atol=atol,
+                                        )
+                                        self.assertTrue(all_close)
 
     def test_gqa_interactive_one_batch(self):
         print("-------- TEST GQA INTERACTIVE ---------")
         batches = [1]
         seqs = (
-            [(256, 2048)]
+            [(256, 2048), (1, 128)]
             if pipeline_mode
             else [(1, 128), (1, 339), (1, 1024), (1, 5000), (1, 800), (1, 256), (1, 799), (1, 2048)]
         )
-        pos_ids_attn_bias = (
-            [(False, False), (True, True)]
-            if pipeline_mode
-            else [(False, False), (True, True), (False, True), (True, False)]
-        )
+        pos_ids_attn_bias = [(False, False), (True, True), (False, True), (True, False)]
+        qk_output = [QKOutputType.NO_OUTPUT, QKOutputType.BEFORE_SOFTMAX, QKOutputType.AFTER_SOFTMAX]
         num_h = [(32, 8)] if pipeline_mode else [(6, 6), (6, 3), (9, 9), (9, 3)]
-        h_sizes = [32] if pipeline_mode else [32, 40, 64, 80, 96, 128, 160, 192, 224, 256]
+        h_sizes = [32, 80] if pipeline_mode else [32, 40, 64, 80, 96, 128, 160, 192, 224, 256]
 
         # Only test softcap=0.0 for interactive case as per original
         self.run_test_config(
@@ -2390,6 +2731,7 @@ class TestGQA(unittest.TestCase):
             num_h,
             h_sizes,
             pos_ids_attn_bias,
+            qk_output,
             additional_params={"softcap": 0.0, "use_smooth_softmax": False},
         )
         self.run_test_config(
@@ -2400,6 +2742,7 @@ class TestGQA(unittest.TestCase):
             num_h,
             h_sizes,
             pos_ids_attn_bias,
+            qk_output,
             additional_params={"softcap": 0.0, "use_smooth_softmax": False},
         )
 

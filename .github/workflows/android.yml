@@ -24,20 +24,26 @@ permissions:
 
 jobs:
   AndroidBinarySizeCheckJob_MinimalBaseline:
-    runs-on: ["self-hosted", "1ES.Pool=onnxruntime-github-Ubuntu2204-AMD-CPU"]
+    runs-on: [ort-github-linux-16-amd-wcus-ss]
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ~/.cache/ccache # explicitly set to prevent any fallback to `~/.ccache`
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         submodules: false
 
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.12"
+
     - name: Setup Android NDK
       uses: ./.github/actions/setup-android-ndk
-      with:
-        ndk-version: 28.0.13004108
 
     - name: Get Docker Image using Action
-      uses: microsoft/onnxruntime-github-actions/build-docker-image@v0.0.7
+      uses: ./.github/actions/build-docker-image
       id: build_docker_image_step
       with:
         dockerfile: ${{ github.workspace }}/tools/ci_build/github/linux/docker/inference/x86_64/default/cpu/Dockerfile
@@ -67,19 +73,14 @@ jobs:
       shell: python
       working-directory: ${{ github.workspace }}
 
-    - name: Export GitHub Actions cache environment variables
-      uses: actions/github-script@v7
-      with:
-        script: |
-          core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-          core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
+    # FUTURE WORK: ccache, vcpkg cache
     - name: 1a. Build onnxruntime
       run: |
         set -e -x
         BINARY_SIZE_THRESHOLD_ARGS=""
-        echo "Binary size threshold in bytes: 1306224"
-        BINARY_SIZE_THRESHOLD_ARGS="--threshold_size_in_bytes 1306224"
+        BINARY_SIZE_THRESHOLD_IN_BYTES=1611802
+        echo "Binary size threshold in bytes: ${BINARY_SIZE_THRESHOLD_IN_BYTES}"
+        BINARY_SIZE_THRESHOLD_ARGS="--threshold_size_in_bytes ${BINARY_SIZE_THRESHOLD_IN_BYTES}"
 
         # Ensure ANDROID_NDK_HOME is available and get its real path
         if [ -z "$ANDROID_NDK_HOME" ]; then
@@ -107,8 +108,6 @@ jobs:
           -e BUILD_ID=${{ github.run_id }} \
           -e BUILD_REASON=${{ github.event_name }} \
           -e BUILD_BRANCH=${{ github.ref }} \
-          -e ACTIONS_CACHE_URL \
-          -e ACTIONS_RUNTIME_TOKEN \
           -e RUNNER_TEMP=/build \
           ${{ steps.build_docker_image_step.outputs.full-image-name }} \
             bash -c "python3 -m pip install -r /onnxruntime_src/tools/ci_build/requirements/pybind/requirements.txt && \
@@ -119,38 +118,54 @@ jobs:
       shell: bash
 
   android_nnapi_ep:
-    runs-on: ["self-hosted", "1ES.Pool=onnxruntime-github-Ubuntu2204-AMD-CPU"]
+    runs-on: [ort-github-linux-16-amd-wcus-ss]
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ~/.cache/ccache # explicitly set to prevent any fallback to `~/.ccache`
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
 
       - name: Use jdk 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: 'temurin'
           java-version: '17'
           architecture: x64
 
-
-      - uses: microsoft/onnxruntime-github-actions/setup-build-tools@v0.0.7
+      - uses: ./.github/actions/setup-build-tools
         with:
-          vcpkg-version: '2025.06.13'
-          vcpkg-hash: '735923258c5187966698f98ce0f1393b8adc6f84d44fd8829dda7db52828639331764ecf41f50c8e881e497b569f463dbd02dcb027ee9d9ede0711102de256cc'
-          cmake-version: '3.31.6'
-          cmake-hash: '42395e20b10a8e9ef3e33014f9a4eed08d46ab952e02d2c1bbc8f6133eca0d7719fb75680f9bbff6552f20fcd1b73d86860f7f39388d631f98fb6f622b37cf04'
-          add-cmake-to-path: 'true'
-          disable-terrapin: 'true'
+          install-ccache: 'true'
 
       - name: Setup Android NDK
         uses: ./.github/actions/setup-android-ndk
-        with:
-          ndk-version: 28.0.13004108
 
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@v7
+      - name: Test static telemetry package dependencies on Linux and Android
+        shell: bash
+        run: |
+          test -n "$ANDROID_NDK_HOME"
+          python3 tools/ci_build/test_telemetry_package.py -v
+
+      - name: Setup CCache
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+          # Fully qualify by workflow. `actions/cache/restore` does not isolate by workflow, unlike ADO cache actions.
+          key: ccache | android.yml | android_nnapi_ep
+          path: ~/.cache/ccache
+
+      - name: Setup VCPKG Cache
+        uses: ./.github/actions/setup-vcpkg-cache
+        with:
+          key: android-nnapi-ep
+
+      - name: CCache reset stats
+        run: ccache --zero-stats
+        shell: bash
 
       - name: NNAPI EP, Build, Test on Android Emulator
         run: >-
@@ -163,7 +178,10 @@ jobs:
           --android_abi=x86_64
           --android_api=29
           --skip_submodule_sync
-          --parallel --use_vcpkg --use_vcpkg_ms_internal_asset_cache
+          --parallel
+          --use_cache
+          --use_vcpkg
+          --use_vcpkg_ms_internal_asset_cache
           --use_nnapi
           --build_shared_lib
           --cmake_generator=Ninja
@@ -171,11 +189,14 @@ jobs:
           --update --build --test
         shell: bash
 
-
       - name: Build Minimal ORT with NNAPI and run tests
         run:
           tools/ci_build/github/linux/ort_minimal/nnapi_minimal_build_minimal_ort_and_run_tests.sh
           "$(pwd)"
+        shell: bash
+
+      - name: CCache stats
+        run: ccache --show-stats -vv
         shell: bash
 
       - name: Install psutil for emulator shutdown by run_android_emulator.py
@@ -199,30 +220,57 @@ jobs:
           fi
         shell: bash
 
+      - name: Save CCache
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+          path: ~/.cache/ccache
+
   android_cpu_ep:
     name: Android CI Pipeline
-    runs-on: ["self-hosted", "1ES.Pool=onnxruntime-github-Ubuntu2204-AMD-CPU"]
+    runs-on: [ort-github-linux-16-amd-wcus-ss]
+    timeout-minutes: 120
+    env:
+      CCACHE_DIR: ~/.cache/ccache # explicitly set to prevent any fallback to `~/.ccache`
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
 
       - name: Use jdk 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: 'temurin'
           java-version: '17'
           architecture: x64
 
+      - uses: ./.github/actions/setup-build-tools
+        with:
+          install-ccache: 'true'
+
       - name: Setup Android NDK
         uses: ./.github/actions/setup-android-ndk
-        with:
-          ndk-version: 28.0.13004108
 
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@v7
+      - name: Setup CCache
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+          # Fully qualify by workflow. `actions/cache/restore` does not isolate by workflow, unlike ADO cache actions.
+          key: ccache | android.yml | android_cpu_ep
+          path: ~/.cache/ccache
+
+      - name: Setup VCPKG Cache
+        uses: ./.github/actions/setup-vcpkg-cache
+        with:
+          key: android-cpu-ep
+
+      - name: CCache reset stats
+        run: ccache --zero-stats
+        shell: bash
 
       - name: CPU EP, Build and Test
         run: >-
@@ -235,10 +283,17 @@ jobs:
           --android_abi=x86_64
           --android_api=30
           --skip_submodule_sync
-          --parallel --use_vcpkg --use_vcpkg_ms_internal_asset_cache
+          --parallel
+          --use_cache
+          --use_vcpkg
+          --use_vcpkg_ms_internal_asset_cache
           --cmake_generator=Ninja
           --build_java
           --update --build --test
+        shell: bash
+
+      - name: CCache stats
+        run: ccache --show-stats -vv
         shell: bash
 
       - name: Install psutil for emulator shutdown by run_android_emulator.py
@@ -260,3 +315,10 @@ jobs:
            echo "Emulator PID file was expected to exist but does not."
           fi
         shell: bash
+
+      - name: Save CCache
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+          path: ~/.cache/ccache

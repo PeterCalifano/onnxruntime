@@ -123,8 +123,8 @@ template <typename T, unsigned TPB>
 __global__ void EmbedLayerNormKernel(
     int hidden_size, const int* input_ids, const int* segment_ids, const T* beta, const T* gamma,
     const T* word_embedding, const T* position_embedding, const T* segment_embedding,
-    const T epsilon, T* output, T* embedding_sum, const int* position_ids, const bool broadcast_position_ids) {
-  KeyValuePairSum pair_sum;
+    float epsilon, T* output, T* embedding_sum, const int* position_ids, const bool broadcast_position_ids) {
+  if (hidden_size == 0) return;
   // 1. lookup word and segment of the block
   // blockIdx.x = position in the sequence
   // blockIdx.y = batch
@@ -133,8 +133,8 @@ __global__ void EmbedLayerNormKernel(
   __shared__ int word_id;
   __shared__ int segment_id;
   __shared__ int position_id;
+  __shared__ float origin;
 
-  const T rld = T(1.f / hidden_size);
   const int sequence_position = blockIdx.y * gridDim.x + blockIdx.x;
   if (threadIdx.x == 0) {
     word_id = input_ids[sequence_position];
@@ -150,6 +150,10 @@ __global__ void EmbedLayerNormKernel(
     } else {
       position_id = position_ids[sequence_position];
     }
+    const T first_word = word_embedding[word_id * hidden_size];
+    const T first_segment = segment_embedding == nullptr ? T(0) : segment_embedding[segment_id * hidden_size];
+    const T first_position = position_embedding[position_id * hidden_size];
+    origin = static_cast<float>(first_word + first_segment + first_position);
   }
   __syncthreads();
 
@@ -162,7 +166,7 @@ __global__ void EmbedLayerNormKernel(
   // the output offset is given by b * (sequence_length * hidden_size) + s * hidden_size
   const int output_offset = sequence_position * hidden_size;
 
-  cub::KeyValuePair<T, T> thread_data(0, 0);
+  WelfordData thread_data{};
 
   for (int it = threadIdx.x; it < hidden_size; it += TPB) {
     const T w(word_embedding[word_offset + it]);
@@ -177,12 +181,12 @@ __global__ void EmbedLayerNormKernel(
       embedding_sum[output_offset + it] = val;
     }
 
-    const T rldval = rld * val;
-    thread_data = pair_sum(thread_data, cub::KeyValuePair<T, T>(rldval, rldval * val));
+    const float val_f = static_cast<float>(val);
+    thread_data.Update(val_f - origin);
   }
 
   // 3. layer norm on the sum
-  LayerNorm<T, TPB>(thread_data, hidden_size, output_offset, beta, gamma, epsilon, output);
+  LayerNorm<T, TPB>(thread_data, origin, hidden_size, output_offset, beta, gamma, epsilon, output);
 }
 
 template <typename T>
@@ -190,7 +194,7 @@ Status EmbedSkipLayerNorm(
     cudaStream_t stream, int hidden_size, int batch_size, int sequence_length,
     const int* input_ids, const int* segment_ids, const T* beta, const T* gamma,
     const T* word_embedding, const T* position_embedding, const T* segment_embedding,
-    const T epsilon, T* output, T* embedding_sum, const int* position_ids,
+    float epsilon, T* output, T* embedding_sum, const int* position_ids,
     const bool broadcast_position_ids) {
   constexpr int tpb = 256;
   const dim3 grid(sequence_length, batch_size, 1);
@@ -238,7 +242,7 @@ Status LaunchEmbedLayerNormKernel(
         stream, hidden_size, batch_size, sequence_length, input_ids, segment_ids,
         reinterpret_cast<const half*>(beta), reinterpret_cast<const half*>(gamma),
         reinterpret_cast<const half*>(word_embedding), reinterpret_cast<const half*>(position_embedding),
-        reinterpret_cast<const half*>(segment_embedding), __float2half_rn(epsilon),
+        reinterpret_cast<const half*>(segment_embedding), epsilon,
         reinterpret_cast<half*>(output), reinterpret_cast<half*>(embedding_sum), position_ids,
         broadcast_position_ids);
   } else {

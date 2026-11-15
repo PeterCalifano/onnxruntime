@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <limits>
+#include <string>
 
 #include "core/common/hash_combine.h"
 #include "core/framework/arena_extend_strategy.h"
@@ -47,7 +48,15 @@ struct TunableOpInfo {
 
 struct CUDAExecutionProviderInfo {
   OrtDevice::DeviceId device_id{0};
-  size_t gpu_mem_limit{std::numeric_limits<size_t>::max()};                         // Will be over-ridden by contents of `default_memory_arena_cfg` (if specified)
+  size_t gpu_mem_limit{std::numeric_limits<size_t>::max()};  // Will be over-ridden by contents of `default_memory_arena_cfg` (if specified)
+
+  // Per-session limit, in bytes, on device memory allocated through the session's CUDA allocators (BFC arena growth,
+  // MoE offload buffers, ...). 0 means no limit. Unlike `gpu_mem_limit`, which only caps the size of the BFC arena,
+  // an allocation that would exceed this limit fails. Not supported with external CUDA allocators or CUDA memory pools.
+  // This is not a provider option and is not part of OrtCUDAProviderOptionsV2: CUDAProviderFactory::CreateProvider
+  // fills it from the session config entry session.moe.offload.gpu_device_mem_limit.
+  size_t gpu_device_mem_limit{0};
+
   ArenaExtendStrategy arena_extend_strategy{ArenaExtendStrategy::kNextPowerOfTwo};  // Will be over-ridden by contents of `default_memory_arena_cfg` (if specified)
   OrtCudnnConvAlgoSearch cudnn_conv_algo_search{OrtCudnnConvAlgoSearchExhaustive};
   bool do_copy_in_default_stream{true};
@@ -65,13 +74,15 @@ struct CUDAExecutionProviderInfo {
   bool cudnn_conv_use_max_workspace{true};
 
   bool enable_cuda_graph{false};
+  int min_num_runs_before_cuda_graph_capture{2};
 
   // By default, for Conv1D, will pad [N,C,D] to [N,C,D,1], if turn on, will pad to [N,C,1,D].
   bool cudnn_conv1d_pad_to_nc1d{false};
 
+  bool enable_cudnn{true};
+
   cuda::TunableOpInfo tunable_op{};
 
-  bool enable_skip_layer_norm_strict_mode{false};
   bool prefer_nhwc{false};
 
   bool use_ep_level_unified_stream{false};
@@ -81,6 +92,17 @@ struct CUDAExecutionProviderInfo {
   bool fuse_conv_bias{false};
 
   int sdpa_kernel{0};
+
+  // 0 disables the custom external-data loader and retains the framework's existing path.
+  // 1 uses the pinned-buffer loader with synchronous reads. 2..64 use that many parallel read tasks.
+  size_t external_data_loader_reading_threads{4};
+  size_t external_data_loader_pinned_memory_bytes{32 * 1024 * 1024};
+  size_t external_data_loader_chunk_bytes{2 * 1024 * 1024};
+  size_t external_data_loader_min_size_bytes{16 * 1024 * 1024};
+  bool external_data_loader_reading_threads_explicit{false};
+  bool external_data_loader_pinned_memory_bytes_explicit{false};
+  bool external_data_loader_chunk_bytes_explicit{false};
+  bool external_data_loader_min_size_bytes_explicit{false};
 
   static CUDAExecutionProviderInfo FromProviderOptions(const ProviderOptions& options);
   static ProviderOptions ToProviderOptions(const CUDAExecutionProviderInfo& info);
@@ -105,7 +127,6 @@ struct std::hash<::onnxruntime::CUDAExecutionProviderInfo> {
                   (static_cast<size_t>(info.tunable_op.enable) << 24) ^
                   (static_cast<size_t>(info.tunable_op.tuning_enable) << 25) ^
                   (static_cast<size_t>(info.cudnn_conv1d_pad_to_nc1d) << 26) ^
-                  (static_cast<size_t>(info.enable_skip_layer_norm_strict_mode) << 27) ^
                   (static_cast<size_t>(info.prefer_nhwc) << 28) ^
                   (static_cast<size_t>(info.use_ep_level_unified_stream) << 29) ^
                   (static_cast<size_t>(info.use_tf32) << 30) ^
@@ -113,8 +134,14 @@ struct std::hash<::onnxruntime::CUDAExecutionProviderInfo> {
     onnxruntime::HashCombine(data, value);
 
     onnxruntime::HashCombine(info.gpu_mem_limit, value);
+    onnxruntime::HashCombine(info.gpu_device_mem_limit, value);
+    onnxruntime::HashCombine(info.min_num_runs_before_cuda_graph_capture, value);
     onnxruntime::HashCombine(info.tunable_op.max_tuning_duration_ms, value);
     onnxruntime::HashCombine(info.sdpa_kernel, value);
+    onnxruntime::HashCombine(info.enable_cudnn, value);
+    onnxruntime::HashCombine(info.external_data_loader_reading_threads, value);
+    onnxruntime::HashCombine(info.external_data_loader_pinned_memory_bytes, value);
+    onnxruntime::HashCombine(info.external_data_loader_chunk_bytes, value);
 
     // Memory pointers
     onnxruntime::HashCombine(reinterpret_cast<size_t>(info.user_compute_stream), value);

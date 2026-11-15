@@ -31,22 +31,24 @@ parameters:
   - name: CudaVersion
     displayName: CUDA version
     type: string
-    default: '12.2'
+    default: '12.8'
     values:
-      - 12.2
+      - 12.8
+      - 13.0
 
 variables:
   - template: templates/common-variables.yml
-  - name: docker_base_image
-    ${{ if eq(parameters.CudaVersion, '11.8') }}:
-      value: onnxruntimebuildcache.azurecr.io/internal/azureml/onnxruntime/build/cuda11_x64_almalinux8_gcc11:20250124.1
-    ${{ if eq(parameters.CudaVersion, '12.2') }}:
-      value: onnxruntimebuildcache.azurecr.io/internal/azureml/onnxruntime/build/cuda12_x64_ubi8_gcc12:20250124.1
+  - name: docker_base_image_family
+    ${{ if eq(parameters.CudaVersion, '13.0') }}:
+      value: cuda13_x64_almalinux8_gcc14
+    ${{ if eq(parameters.CudaVersion, '12.8') }}:
+      value: cuda12_x64_almalinux8_gcc14
   - name: linux_trt_version
-    ${{ if eq(parameters.CudaVersion, '11.8') }}:
-      value: ${{ variables.linux_trt_version_cuda11 }}
-    ${{ if eq(parameters.CudaVersion, '12.2') }}:
+    ${{ if eq(parameters.CudaVersion, '13.0') }}:
+      value: ${{ variables.linux_trt_version_cuda13 }}
+    ${{ if eq(parameters.CudaVersion, '12.8') }}:
       value: ${{ variables.linux_trt_version_cuda12 }}
+
 
 jobs:
 - job: Linux_Build
@@ -60,45 +62,53 @@ jobs:
     clean: all
   pool: onnxruntime-tensorrt-linuxbuild-T4
   steps:
+  - template: templates/jobs/checkout-and-git-redirect.yml
 
-  - checkout: self
-    clean: true
-    submodules: none
+  - template: templates/setup-feeds-and-python-steps.yml
+    parameters:
+      versionSpec: '3.12'
+      architecture: 'x64'
 
   - template: templates/get-docker-image-steps.yml
     parameters:
       Dockerfile: tools/ci_build/github/linux/docker/Dockerfile.manylinux2_28_cuda
       Context: tools/ci_build/github/linux/docker
+      BaseImageFamily: ${{ variables.docker_base_image_family }}
       DockerBuildArgs: "
       --network=host
-      --build-arg BASEIMAGE=${{ variables.docker_base_image }}
       --build-arg TRT_VERSION=${{ variables.linux_trt_version }}
       --build-arg BUILD_UID=$( id -u )
       "
       Repository: onnxruntimetensorrtcudaminimalbuild
 
-  - template: templates/linux-build-step-with-cache.yml
-    parameters:
-      WithCache: true
-      Today: $(TODAY)
-      AdditionalKey: gpu_tensorrt_cuda_minimal
-      CacheDir: '$(ORT_CACHE_DIR)'
-      BuildStep:
-        - task: CmdLine@2
-          inputs:
-            script: |
-              docker run -e SYSTEM_COLLECTIONURI --gpus all --rm \
-                  --volume /data/onnx:/data/onnx:ro \
-                  --volume $(Build.SourcesDirectory):/onnxruntime_src \
-                  --volume $(Build.BinariesDirectory):/build \
-                  --volume /data/models:/build/models:ro \
-                  --volume $HOME/.onnx:/home/onnxruntimedev/.onnx \
-                  --volume $(ORT_CACHE_DIR):/cache \
-                  -e ALLOW_RELEASED_ONNX_OPSET_ONLY=0 \
-                  -e NIGHTLY_BUILD \
-                  -e BUILD_BUILDNUMBER \
-                  -e CCACHE_DIR=/cache -w /onnxruntime_src \
-                  onnxruntimetensorrtcudaminimalbuild tools/ci_build/github/linux/build_tensorrt_ci.sh --cuda_minimal=ON
-            workingDirectory: $(Build.SourcesDirectory)
+  - template: templates/setup-vcpkg-cache.yml
+
+  - task: CmdLine@2
+    inputs:
+      script: |
+          docker run \
+              --volume "${VCPKG_DEFAULT_BINARY_CACHE}:/vcpkg-binary-cache" \
+              -e VCPKG_DEFAULT_BINARY_CACHE=/vcpkg-binary-cache \
+              --gpus all \
+              --rm \
+              --volume "/data/models:/build/models:ro" \
+              --volume "/data/onnx:/data/onnx:ro" \
+              --volume "${BUILD_BINARIESDIRECTORY}:/build" \
+              --volume "${BUILD_SOURCESDIRECTORY}:/onnxruntime_src" \
+              --volume "${HOME}/.gitconfig:/home/onnxruntimedev/.gitconfig:ro" \
+              --volume "${HOME}/.gradle:/home/onnxruntimedev/.gradle" \
+              --volume "${HOME}/.m2:/home/onnxruntimedev/.m2:ro" \
+              --volume "${HOME}/.onnx:/home/onnxruntimedev/.onnx" \
+              --volume "${NPM_CONFIG_USERCONFIG}:/tmp/.npmrc:ro" \
+              -e ALLOW_RELEASED_ONNX_OPSET_ONLY=0 \
+              -e BUILD_BUILDNUMBER \
+              -e NIGHTLY_BUILD \
+              -e NPM_CONFIG_USERCONFIG=/tmp/.npmrc \
+              -e PIP_INDEX_URL \
+              -e SYSTEM_COLLECTIONURI \
+              -w /onnxruntime_src \
+              onnxruntimetensorrtcudaminimalbuild \
+              tools/ci_build/github/linux/build_tensorrt_ci.sh --cuda_minimal=ON
+      workingDirectory: $(Build.SourcesDirectory)
 
   - template: templates/explicitly-defined-final-tasks.yml

@@ -3,6 +3,12 @@
 
 #include "einsum_auxiliary_ops.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <vector>
+
+#include "core/common/safeint.h"
+
 using namespace onnxruntime::common;
 
 namespace onnxruntime {
@@ -22,6 +28,16 @@ Status DataCopy(const Tensor& input, Tensor& output, void* /*einsum_cuda_assets*
   return Status::OK();
 }
 
+std::unique_ptr<Tensor> CreateTensor(const DataTypeImpl* type, const TensorShape& shape, AllocatorPtr allocator) {
+  return std::make_unique<Tensor>(type, shape, std::move(allocator));
+}
+
+// CPU specific Zero buffer helper
+Status ZeroBuffer(Tensor& input, void* /*einsum_cuda_assets*/) {
+  memset(input.MutableDataRaw(), 0, input.SizeInBytes());
+  return Status::OK();
+}
+
 // CPU specific Transpose helper
 Status Transpose(const gsl::span<const size_t>& permutation, const Tensor& input,
                  Tensor& output, const TensorShape* input_shape_override, void* /*einsum_cuda_assets*/) {
@@ -33,6 +49,7 @@ template <typename T>
 Status MatMul(const T* input_1_data, const T* input_2_data, T* output_data,
               size_t left_stride, size_t right_stride, size_t output_stride,
               size_t num_batches, size_t M, size_t K, size_t N, concurrency::ThreadPool* tp,
+              const void* mlas_backend_config,
               void* /*einsum_cuda_assets*/) {
   for (size_t i = 0; i < num_batches; ++i) {
     math::MatMul<T>(
@@ -41,7 +58,82 @@ Status MatMul(const T* input_1_data, const T* input_2_data, T* output_data,
         static_cast<int>(K),
         input_1_data + i * left_stride,
         input_2_data + i * right_stride,
-        output_data + i * output_stride, tp);
+        output_data + i * output_stride, tp,
+        reinterpret_cast<const MLAS_BACKEND_KERNEL_SELECTOR_CONFIG*>(mlas_backend_config));
+  }
+
+  return Status::OK();
+}
+
+template <>
+Status MatMul<BFloat16>(const BFloat16* input_1_data, const BFloat16* input_2_data,
+                        BFloat16* output_data, size_t left_stride, size_t right_stride,
+                        size_t output_stride, size_t num_batches, size_t M, size_t K, size_t N,
+                        concurrency::ThreadPool* tp, [[maybe_unused]] const void* mlas_backend_config,
+                        void* /*einsum_cuda_assets*/) {
+#if defined(__aarch64__) && defined(__linux__)
+  if (M > 0 && N > 0 && K > 0 && num_batches > 0 && MlasBf16AccelerationSupported()) {
+    const size_t left_matrix_size = static_cast<size_t>(SafeInt<size_t>(M) * K);
+    const size_t right_matrix_size = static_cast<size_t>(SafeInt<size_t>(K) * N);
+    const size_t output_matrix_size = static_cast<size_t>(SafeInt<size_t>(M) * N);
+    std::vector<float> float_left(left_matrix_size);
+    std::vector<float> float_right(right_matrix_size);
+    std::vector<float> float_output(output_matrix_size);
+
+    for (size_t batch = 0; batch < num_batches; ++batch) {
+      const BFloat16* left = input_1_data + batch * left_stride;
+      const BFloat16* right = input_2_data + batch * right_stride;
+
+      concurrency::ThreadPool::TrySimpleParallelFor(
+          tp, onnxruntime::narrow<std::ptrdiff_t>(left_matrix_size),
+          [&](std::ptrdiff_t index) { float_left[index] = left[index].ToFloat(); });
+      concurrency::ThreadPool::TrySimpleParallelFor(
+          tp, onnxruntime::narrow<std::ptrdiff_t>(right_matrix_size),
+          [&](std::ptrdiff_t index) { float_right[index] = right[index].ToFloat(); });
+
+      MLAS_SBGEMM_DATA_PARAMS params{};
+      params.A = float_left.data();
+      params.lda = K;
+      params.B = float_right.data();
+      params.ldb = N;
+      params.C = float_output.data();
+      params.ldc = N;
+      params.AIsfp32 = true;
+      params.BIsfp32 = true;
+
+      MlasSBGemmBatch(
+          CblasNoTrans, CblasNoTrans, M, N, K, 1, &params, tp,
+          reinterpret_cast<const MLAS_BACKEND_KERNEL_SELECTOR_CONFIG*>(mlas_backend_config));
+
+      BFloat16* output = output_data + batch * output_stride;
+      concurrency::ThreadPool::TrySimpleParallelFor(
+          tp, onnxruntime::narrow<std::ptrdiff_t>(output_matrix_size),
+          [&](std::ptrdiff_t index) {
+            const size_t output_index = static_cast<size_t>(index);
+            output[output_index] = BFloat16(float_output[output_index]);
+          });
+    }
+    return Status::OK();
+  }
+#endif
+
+  for (size_t batch = 0; batch < num_batches; ++batch) {
+    const BFloat16* left = input_1_data + batch * left_stride;
+    const BFloat16* right = input_2_data + batch * right_stride;
+    BFloat16* output = output_data + batch * output_stride;
+
+    concurrency::ThreadPool::TrySimpleParallelFor(
+        tp, onnxruntime::narrow<std::ptrdiff_t>(SafeInt<size_t>(M) * N),
+        [&](std::ptrdiff_t index) {
+          const size_t output_index = static_cast<size_t>(index);
+          const size_t m = output_index / N;
+          const size_t n = output_index % N;
+          float sum = 0.0f;
+          for (size_t k = 0; k < K; ++k) {
+            sum += left[m * K + k].ToFloat() * right[k * N + n].ToFloat();
+          }
+          output[m * N + n] = BFloat16(sum);
+        });
   }
 
   return Status::OK();
@@ -56,6 +148,30 @@ std::unique_ptr<Tensor> ReduceSum(const Tensor& input, gsl::span<const int64_t> 
   return onnxruntime::ReduceSum<T>::Impl(input, reduce_axes,
                                          allocator, tp, keep_dims,
                                          input_shape_override);
+}
+
+template <>
+std::unique_ptr<Tensor> ReduceSum<BFloat16>(const Tensor& input,
+                                            gsl::span<const int64_t> reduce_axes,
+                                            bool keep_dims, AllocatorPtr allocator,
+                                            const TensorShape* input_shape_override,
+                                            concurrency::ThreadPool* tp,
+                                            void* /*einsum_cuda_assets*/) {
+  Tensor float_input(DataTypeImpl::GetType<float>(),
+                     input_shape_override != nullptr ? *input_shape_override : input.Shape(), allocator);
+  const auto input_data = input.DataAsSpan<BFloat16>();
+  auto float_input_data = float_input.MutableDataAsSpan<float>();
+  std::transform(input_data.begin(), input_data.end(), float_input_data.begin(),
+                 [](BFloat16 value) { return value.ToFloat(); });
+
+  auto float_output = onnxruntime::ReduceSum<float>::Impl(
+      float_input, reduce_axes, allocator, tp, keep_dims, input_shape_override);
+  auto output = std::make_unique<Tensor>(DataTypeImpl::GetType<BFloat16>(), float_output->Shape(), allocator);
+  const auto float_output_data = float_output->DataAsSpan<float>();
+  auto output_data = output->MutableDataAsSpan<BFloat16>();
+  std::transform(float_output_data.begin(), float_output_data.end(), output_data.begin(),
+                 [](float value) { return BFloat16(value); });
+  return output;
 }
 // CPU specific Diagonal helper(s)
 static inline bool IsTransposeRequiredForDiagonal(int64_t dim_1, int64_t dim_2, int64_t rank) {
@@ -148,6 +264,11 @@ static std::unique_ptr<Tensor> DiagonalInnermostDims(const Tensor& input,
                                      reinterpret_cast<double*>(output->MutableDataRaw()),
                                      batch_size, base_stride, inner_stride);
       break;
+    case 2:
+      DiagonalDataAssignment<BFloat16>(reinterpret_cast<const BFloat16*>(input.DataRaw()),
+                                       reinterpret_cast<BFloat16*>(output->MutableDataRaw()),
+                                       batch_size, base_stride, inner_stride);
+      break;
 
     default:
       ORT_THROW("Einsum op: Unsupported data type for Diagonal ", input.DataType());
@@ -214,7 +335,7 @@ std::unique_ptr<Tensor> Diagonal(const Tensor& input, int64_t dim_1, int64_t dim
 
     // Permutate the input so that the dims from which we need the diagonal forms the innermost dims
     // (Pass in CPU Transpose function here as this Diagonal method will only be used for CPU based diagonal parsing)
-    auto transposed = EinsumOp::Transpose(input, input_dims, permutation, allocator, nullptr, Transpose);
+    auto transposed = EinsumOp::Transpose(input, input_dims, permutation, allocator, nullptr, Transpose, CreateTensor);
 
     // Parse the diagonal from the innermost dims
     output = DiagonalInnermostDims(*transposed, preserve_innermost_dim_val, allocator);
@@ -230,7 +351,7 @@ std::unique_ptr<Tensor> Diagonal(const Tensor& input, int64_t dim_1, int64_t dim
 
     // Permutate using the reverse permutation to get back the original axes ordering
     // (Pass in CPU Transpose function here as this Diagonal method will only be used for CPU based diagonal parsing)
-    output = EinsumOp::Transpose(*output, output->Shape().GetDims(), reverse_permutation, allocator, nullptr, Transpose);
+    output = EinsumOp::Transpose(*output, output->Shape().GetDims(), reverse_permutation, allocator, nullptr, Transpose, CreateTensor);
   } else {
     // No transposing required
     output = DiagonalInnermostDims(input, preserve_innermost_dim_val, allocator);
@@ -251,108 +372,6 @@ std::unique_ptr<Tensor> Diagonal(const Tensor& input, int64_t dim_1, int64_t dim
 
 }  // namespace DeviceHelpers
 
-// This helps decide if we need to apply (and pay the cost) of a Transpose
-bool IsTransposeRequired(size_t input_rank, const gsl::span<const size_t>& permutation) {
-  ORT_ENFORCE(input_rank == permutation.size(), "The rank of the input must match permutation size for Transpose");
-
-  // No transpose required for scalars
-  if (input_rank == 0) {
-    return false;
-  }
-
-  // Weeds out cases where permutation is something like [0, 1, 2] for a 3D input and so on
-  bool transpose_required = false;
-  for (size_t i = 0; i < input_rank; ++i) {
-    if (permutation[i] != i) {
-      transpose_required = true;
-      break;
-    }
-  }
-
-  return transpose_required;
-}
-
-// The following are thin wrappers over device specific helpers
-std::unique_ptr<Tensor> Transpose(const Tensor& input, const TensorShape& input_shape_override,
-                                  const gsl::span<const size_t>& permutation, AllocatorPtr allocator,
-                                  void* einsum_cuda_assets, const DeviceHelpers::Transpose& device_transpose_func) {
-  auto input_rank = input_shape_override.NumDimensions();
-  ORT_ENFORCE(input_rank == permutation.size(), "Length of permutation must match the rank of the input to be permutated");
-
-  TensorShapeVector output_dims;
-  output_dims.reserve(input_rank);
-
-  for (const auto& dim : permutation) {
-    output_dims.push_back(input_shape_override[dim]);
-  }
-
-  // Pass in allocator as that will be used as an allocator deleter by the framework
-  // and it will de-allocate the memory for this intermediate tensor when it goes out of scope
-  std::unique_ptr<Tensor> output = std::make_unique<Tensor>(input.DataType(), output_dims, allocator);
-
-  TensorShape overridden_shape(input_shape_override);
-
-  auto status = device_transpose_func(permutation, input, *output, &overridden_shape, einsum_cuda_assets);
-
-  if (!status.IsOK()) {
-    ORT_THROW(ONNXRUNTIME, FAIL, "Einsum op: Transpose failed: ", status.ErrorMessage());
-  }
-  return output;
-}
-
-template <typename T>
-std::unique_ptr<Tensor> MatMul(const Tensor& input_1, const gsl::span<const int64_t>& input_shape_1_override,
-                               const Tensor& input_2, const gsl::span<const int64_t>& input_shape_2_override,
-                               AllocatorPtr allocator, concurrency::ThreadPool* tp, void* einsum_cuda_assets,
-                               const DeviceHelpers::MatMul<T>& device_matmul_func) {
-  // Sanity checks before the actual MatMul
-  ORT_ENFORCE(input_1.DataType() == input_2.DataType(), "Data types of the inputs must match for MatMul");
-  ORT_ENFORCE(input_shape_1_override.size() == 3 && input_shape_2_override.size() == 3, "Only 1 batch dimension is allowed for MatMul");
-  ORT_ENFORCE(input_shape_1_override[0] == input_shape_2_override[0], "Batch dimension should match for MatMul;");
-  ORT_ENFORCE(input_shape_1_override[2] == input_shape_2_override[1], "Incompatible matrix dimensions for matMul");
-
-  size_t batches = static_cast<size_t>(input_shape_1_override[0]);
-  size_t M = static_cast<size_t>(input_shape_1_override[1]);
-  size_t K = static_cast<size_t>(input_shape_1_override[2]);
-  size_t N = static_cast<size_t>(input_shape_2_override[2]);
-
-  size_t left_offset = M * K;
-  size_t right_offset = K * N;
-  size_t output_offset = M * N;
-
-  TensorShapeVector output_dims;
-  output_dims.reserve(3);
-  output_dims.push_back(static_cast<int64_t>(batches));
-  output_dims.push_back(static_cast<int64_t>(M));
-  output_dims.push_back(static_cast<int64_t>(N));
-
-  // Pass in allocator as that will be used as an allocator deleter by the framework
-  // and it will de-allocate the memory for this intermediate tensor when it goes out of scope
-  std::unique_ptr<Tensor> output = std::make_unique<Tensor>(input_1.DataType(), output_dims, allocator);
-
-  const T* input_1_data = input_1.Data<T>();
-  const T* input_2_data = input_2.Data<T>();
-  T* output_data = output->MutableData<T>();
-
-  auto status = device_matmul_func(input_1_data, input_2_data, output_data,
-                                   left_offset, right_offset, output_offset, batches, M, K, N, tp, einsum_cuda_assets);
-
-  if (!status.IsOK()) {
-    ORT_THROW(ONNXRUNTIME, FAIL, "Einsum op: Exception during MatMul operation: ",
-              status.ErrorMessage());
-  }
-
-  return output;
-}
-
-template <typename T>
-std::unique_ptr<Tensor> ReduceSum(const Tensor& input, const TensorShape& input_shape_override,
-                                  gsl::span<const int64_t> reduce_axes, AllocatorPtr allocator,
-                                  concurrency::ThreadPool* tp, void* einsum_cuda_assets,
-                                  const DeviceHelpers::ReduceSum<T>& device_reduce_sum_func) {
-  return device_reduce_sum_func(input, reduce_axes, true, allocator, &input_shape_override, tp, einsum_cuda_assets);
-}
-
 // Explicit template instantiations of functions
 
 // float
@@ -360,13 +379,8 @@ template Status DeviceHelpers::CpuDeviceHelpers::MatMul<float>(
     const float* input_1_data, const float* input_2_data, float* output_data,
     size_t left_stride, size_t right_stride, size_t output_stride,
     size_t num_batches, size_t M, size_t K, size_t N, concurrency::ThreadPool* tp,
+    const void* mlas_backend_config,
     void* einsum_cuda_assets);
-
-template std::unique_ptr<Tensor> MatMul<float>(
-    const Tensor& input_1, const gsl::span<const int64_t>& input_shape_1_override,
-    const Tensor& input_2, const gsl::span<const int64_t>& input_shape_2_override,
-    AllocatorPtr allocator, concurrency::ThreadPool* tp, void* einsum_cuda_assets,
-    const DeviceHelpers::MatMul<float>& device_matmul_func);
 
 template std::unique_ptr<Tensor> DeviceHelpers::CpuDeviceHelpers::ReduceSum<float>(
     const Tensor& input, gsl::span<const int64_t> reduce_axes,
@@ -374,23 +388,13 @@ template std::unique_ptr<Tensor> DeviceHelpers::CpuDeviceHelpers::ReduceSum<floa
     const TensorShape* input_shape_override,
     concurrency::ThreadPool* tp, void* einsum_cuda_assets);
 
-template std::unique_ptr<Tensor> ReduceSum<float>(
-    const Tensor& input, const TensorShape& input_shape_override,
-    gsl::span<const int64_t> reduce_axes, AllocatorPtr allocator,
-    concurrency::ThreadPool* tp, void* einsum_cuda_assets, const DeviceHelpers::ReduceSum<float>& device_reduce_sum_func);
-
 // int32_t
 template Status DeviceHelpers::CpuDeviceHelpers::MatMul<int32_t>(
     const int32_t* input_1_data, const int32_t* input_2_data, int32_t* output_data,
     size_t left_stride, size_t right_stride, size_t output_stride,
     size_t num_batches, size_t M, size_t K, size_t N, concurrency::ThreadPool* tp,
+    const void* mlas_backend_config,
     void* einsum_cuda_assets);
-
-template std::unique_ptr<Tensor> MatMul<int32_t>(
-    const Tensor& input_1, const gsl::span<const int64_t>& input_shape_1_override,
-    const Tensor& input_2, const gsl::span<const int64_t>& input_shape_2_override,
-    AllocatorPtr allocator, concurrency::ThreadPool* tp, void* einsum_cuda_assets,
-    const DeviceHelpers::MatMul<int32_t>& device_matmul_func);
 
 template std::unique_ptr<Tensor> DeviceHelpers::CpuDeviceHelpers::ReduceSum<int32_t>(
     const Tensor& input, gsl::span<const int64_t> reduce_axes,
@@ -398,24 +402,13 @@ template std::unique_ptr<Tensor> DeviceHelpers::CpuDeviceHelpers::ReduceSum<int3
     const TensorShape* input_shape_override,
     concurrency::ThreadPool* tp, void* einsum_cuda_assets);
 
-template std::unique_ptr<Tensor> ReduceSum<int32_t>(
-    const Tensor& input, const TensorShape& input_shape_override,
-    gsl::span<const int64_t> reduce_axes, AllocatorPtr allocator,
-    concurrency::ThreadPool* tp, void* einsum_cuda_assets,
-    const DeviceHelpers::ReduceSum<int32_t>& device_reduce_sum_func);
-
 // double
 template Status DeviceHelpers::CpuDeviceHelpers::MatMul<double>(
     const double* input_1_data, const double* input_2_data, double* output_data,
     size_t left_stride, size_t right_stride, size_t output_stride,
     size_t num_batches, size_t M, size_t K, size_t N, concurrency::ThreadPool* tp,
+    const void* mlas_backend_config,
     void* einsum_cuda_assets);
-
-template std::unique_ptr<Tensor> MatMul<double>(
-    const Tensor& input_1, const gsl::span<const int64_t>& input_shape_1_override,
-    const Tensor& input_2, const gsl::span<const int64_t>& input_shape_2_override,
-    AllocatorPtr allocator, concurrency::ThreadPool* tp, void* einsum_cuda_assets,
-    const DeviceHelpers::MatMul<double>& device_matmul_func);
 
 template std::unique_ptr<Tensor> DeviceHelpers::CpuDeviceHelpers::ReduceSum<double>(
     const Tensor& input, gsl::span<const int64_t> reduce_axes,
@@ -423,17 +416,12 @@ template std::unique_ptr<Tensor> DeviceHelpers::CpuDeviceHelpers::ReduceSum<doub
     const TensorShape* input_shape_override,
     concurrency::ThreadPool* tp, void* einsum_cuda_assets);
 
-template std::unique_ptr<Tensor> ReduceSum<double>(
-    const Tensor& input, const TensorShape& input_shape_override,
-    gsl::span<const int64_t> reduce_axes, AllocatorPtr allocator,
-    concurrency::ThreadPool* tp, void* einsum_cuda_assets,
-    const DeviceHelpers::ReduceSum<double>& device_reduce_sum_func);
-
 // int64_t
 template Status DeviceHelpers::CpuDeviceHelpers::MatMul<int64_t>(
     const int64_t* input_1_data, const int64_t* input_2_data, int64_t* output_data,
     size_t left_stride, size_t right_stride, size_t output_stride,
     size_t num_batches, size_t M, size_t K, size_t N, concurrency::ThreadPool* tp,
+    const void* mlas_backend_config,
     void* einsum_cuda_assets);
 
 template std::unique_ptr<Tensor> DeviceHelpers::CpuDeviceHelpers::ReduceSum<int64_t>(
@@ -441,30 +429,6 @@ template std::unique_ptr<Tensor> DeviceHelpers::CpuDeviceHelpers::ReduceSum<int6
     bool keep_dims, AllocatorPtr allocator,
     const TensorShape* input_shape_override,
     concurrency::ThreadPool* tp, void* einsum_cuda_assets);
-
-template std::unique_ptr<Tensor> MatMul<int64_t>(
-    const Tensor& input_1, const gsl::span<const int64_t>& input_shape_1_override,
-    const Tensor& input_2, const gsl::span<const int64_t>& input_shape_2_override,
-    AllocatorPtr allocator, concurrency::ThreadPool* tp, void* einsum_cuda_assets,
-    const DeviceHelpers::MatMul<int64_t>& device_matmul_func);
-
-template std::unique_ptr<Tensor> ReduceSum<int64_t>(
-    const Tensor& input, const TensorShape& input_shape_override,
-    gsl::span<const int64_t> reduce_axes, AllocatorPtr allocator,
-    concurrency::ThreadPool* tp, void* einsum_cuda_assets, const DeviceHelpers::ReduceSum<int64_t>& reduce_sum_func);
-
-// MLFloat16
-template std::unique_ptr<Tensor> MatMul<MLFloat16>(
-    const Tensor& input_1, const gsl::span<const int64_t>& input_shape_1_override,
-    const Tensor& input_2, const gsl::span<const int64_t>& input_shape_2_override,
-    AllocatorPtr allocator, concurrency::ThreadPool* tp, void* einsum_cuda_assets,
-    const DeviceHelpers::MatMul<MLFloat16>& device_matmul_func);
-
-template std::unique_ptr<Tensor> ReduceSum<MLFloat16>(
-    const Tensor& input, const TensorShape& input_shape_override,
-    gsl::span<const int64_t> reduce_axes, AllocatorPtr allocator,
-    concurrency::ThreadPool* tp, void* einsum_cuda_assets,
-    const DeviceHelpers::ReduceSum<MLFloat16>& device_reduce_sum_func);
 
 }  // namespace EinsumOp
 }  // namespace onnxruntime

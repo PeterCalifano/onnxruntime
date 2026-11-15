@@ -2,16 +2,25 @@
 // Copyright 2023 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // Licensed under the MIT License.
 
+#include "core/mlas/inc/mlas.h"
 #include "core/session/onnxruntime_session_options_config_keys.h"
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
-#include "test/providers/run_options_config_keys.h"
+#include "core/session/inference_session.h"
 #include "test/common/dnnl_op_test_utils.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
+#include "test/util/include/test_environment.h"
 #include "default_providers.h"
 
-#if defined(__aarch64__) && defined(__linux__)
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <random>
+
+#if defined(MLAS_SBGEMM_AVAILABLE)
 
 namespace onnxruntime {
 namespace test {
@@ -169,6 +178,146 @@ void RunMatMulTest(int32_t opset_version) {
   RunMatMulTest<T>(opset_version, false, false, false);
 }
 
+TEST(MathOpTest, MatMulFloatTypeFastMathKTailDoesNotReadPaddedA) {
+  constexpr int64_t M = 1;
+  constexpr int64_t N = 8;
+
+  for (const int64_t K : std::array<int64_t, 5>{13, 14, 15, 16, 17}) {
+    SCOPED_TRACE("K=" + std::to_string(K));
+
+    std::vector<float> input0_vals(K);
+    std::iota(input0_vals.begin(), input0_vals.end(), 1.0f);
+
+    std::vector<float> input1_vals(K * N, 1.0f);
+
+    std::vector<float> expected_vals(N, std::accumulate(input0_vals.begin(), input0_vals.end(), 0.0f));
+
+    ONNX_NAMESPACE::ModelProto model;
+    model.set_ir_version(ONNX_NAMESPACE::Version::IR_VERSION);
+    model.add_opset_import()->set_version(7);
+
+    auto* graph = model.mutable_graph();
+    graph->set_name("MatMulKTailGraph");
+
+    auto* input = graph->add_input();
+    input->set_name("A");
+    auto* input_tensor_type = input->mutable_type()->mutable_tensor_type();
+    input_tensor_type->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    input_tensor_type->mutable_shape()->add_dim()->set_dim_value(M);
+    input_tensor_type->mutable_shape()->add_dim()->set_dim_value(K);
+
+    auto* output = graph->add_output();
+    output->set_name("Y");
+    auto* output_tensor_type = output->mutable_type()->mutable_tensor_type();
+    output_tensor_type->set_elem_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    output_tensor_type->mutable_shape()->add_dim()->set_dim_value(M);
+    output_tensor_type->mutable_shape()->add_dim()->set_dim_value(N);
+
+    auto* b_initializer = graph->add_initializer();
+    b_initializer->set_name("B");
+    b_initializer->set_data_type(ONNX_NAMESPACE::TensorProto_DataType_FLOAT);
+    b_initializer->add_dims(K);
+    b_initializer->add_dims(N);
+    for (float value : input1_vals) {
+      b_initializer->add_float_data(value);
+    }
+
+    auto* matmul_node = graph->add_node();
+    matmul_node->set_name("MatMulKTail");
+    matmul_node->set_op_type("MatMul");
+    matmul_node->add_input("A");
+    matmul_node->add_input("B");
+    matmul_node->add_output("Y");
+
+    std::string serialized_model;
+    ASSERT_TRUE(model.SerializeToString(&serialized_model));
+
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(
+        kOrtSessionOptionsMlasGemmFastMathArm64Bfloat16, "1"));
+
+    InferenceSession session_object{so, GetEnvironment()};
+    ASSERT_STATUS_OK(session_object.RegisterExecutionProvider(DefaultCpuExecutionProvider()));
+
+    std::stringstream model_stream(serialized_model);
+    ASSERT_STATUS_OK(session_object.Load(model_stream));
+    ASSERT_STATUS_OK(session_object.Initialize());
+
+    std::vector<float> input0_backing(input0_vals.begin(), input0_vals.end());
+    // Poison a full 4-float NEON load past the logical A row to verify that
+    // SBGemm K-tail handling does not consume overread values.
+    input0_backing.resize(K + 4, std::numeric_limits<float>::quiet_NaN());
+
+    OrtValue input0;
+    Tensor::InitOrtValue(DataTypeImpl::GetType<float>(), TensorShape({M, K}), input0_backing.data(),
+                         OrtMemoryInfo(CPU, OrtAllocatorType::OrtDeviceAllocator), input0);
+
+    NameMLValMap feeds;
+    feeds.insert(std::make_pair(std::string("A"), input0));
+
+    std::vector<OrtValue> fetches;
+    ASSERT_STATUS_OK(session_object.Run(RunOptions{}, feeds, AsSpan({std::string("Y")}), &fetches));
+    ASSERT_EQ(fetches.size(), 1u);
+    ASSERT_TRUE(fetches[0].IsTensor());
+
+    const auto& output_tensor = fetches[0].Get<Tensor>();
+    ASSERT_EQ(output_tensor.Shape(), TensorShape({M, N}));
+
+    const auto* output_data = output_tensor.Data<float>();
+    for (int64_t i = 0; i < N; ++i) {
+      ASSERT_TRUE(std::isfinite(output_data[i])) << "Output " << i << " should not include padded A tail values.";
+      ASSERT_EQ(output_data[i], expected_vals[i]) << "Output " << i;
+    }
+  }
+}
+
+// A non-constant B takes the non-packed SBGemm path, which must not hand the kernel more than 256 rows of K at once.
+// Inputs are small integers, exact in bf16, so every output element can be compared exactly. They are pseudo-random
+// because a periodic pattern can make wrongly read rows equal to the right ones.
+TEST(MathOpTest, MatMulFloatTypeFastMathRuntimeBDeepK) {
+  struct Shape {
+    int64_t M, K, N;
+  };
+  // K = 256 fits in one K slice; K = 257 is the first shape that needs two.
+  constexpr std::array<Shape, 7> shapes{{{64, 256, 32},
+                                         {64, 257, 32},
+                                         {64, 300, 32},
+                                         {64, 384, 64},
+                                         {7, 512, 11},
+                                         {1, 600, 8},
+                                         {128, 512, 32}}};
+  for (const Shape& s : shapes) {
+    SCOPED_TRACE("M=" + std::to_string(s.M) + " K=" + std::to_string(s.K) + " N=" + std::to_string(s.N));
+
+    std::mt19937 rng(42);
+    auto small_int = [&rng]() { return static_cast<float>(static_cast<int>(rng() % 5) - 2); };
+    std::vector<float> a(s.M * s.K), b(s.K * s.N), expected(s.M * s.N, 0.0f);
+    std::generate(a.begin(), a.end(), small_int);
+    std::generate(b.begin(), b.end(), small_int);
+    for (int64_t i = 0; i < s.M; ++i) {
+      for (int64_t n = 0; n < s.N; ++n) {
+        for (int64_t k = 0; k < s.K; ++k) {
+          expected[i * s.N + n] += a[i * s.K + k] * b[k * s.N + n];
+        }
+      }
+    }
+
+    OpTester test("MatMul", 13);
+    test.AddInput<float>("A", {s.M, s.K}, a);
+    test.AddInput<float>("B", {s.K, s.N}, b, /*is_initializer*/ false);
+    test.AddOutput<float>("Y", {s.M, s.N}, expected);
+
+    SessionOptions so;
+    ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsMlasGemmFastMathArm64Bfloat16, "1"));
+
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    test.ConfigEps(std::move(execution_providers))
+        .Config(so)
+        .RunWithConfig();
+  }
+}
+
 TEST(MathOpTest, MatMulFloatType_FastMath) {
   // TODO: Unskip when fixed #41968513
   if (DefaultDmlExecutionProvider().get() != nullptr) {
@@ -183,6 +332,36 @@ TEST(MathOpTest, MatMulFloatTypeInitializer_FastMath) {
     GTEST_SKIP() << "Skipping because of the following error: Assertion failed: m_bufferTensorDesc.TotalTensorSizeInBytes >= ComputeByteSizeFromDimensions(nonBroadcastDimensions, dataType)";
   }
   RunMatMulTest<float>(7, false, true, false);
+}
+
+TEST(MathOpTest, FusedMatMulNonUnitAlpha_FastMathEnabled) {
+  constexpr int64_t batch_size = 2;
+  constexpr int64_t m = 32;
+  constexpr int64_t n = 32;
+  constexpr int64_t k = 64;
+  constexpr float alpha = 0.125f;
+
+  OpTester test("FusedMatMul", 1, kMSDomain);
+  test.AddInput<float>("A", {1, batch_size, m, k},
+                       std::vector<float>(batch_size * m * k, 1.0f));
+  test.AddInput<float>("B", {1, batch_size, k, n},
+                       std::vector<float>(batch_size * k * n, 1.0f));
+  test.AddAttribute("transA", static_cast<int64_t>(0));
+  test.AddAttribute("transB", static_cast<int64_t>(0));
+  test.AddAttribute("transBatchA", static_cast<int64_t>(0));
+  test.AddAttribute("transBatchB", static_cast<int64_t>(0));
+  test.AddAttribute("alpha", alpha);
+  test.AddOutput<float>("Y", {1, batch_size, m, n},
+                        std::vector<float>(batch_size * m * n, alpha * k));
+
+  // SBGEMM does not implement general alpha scaling. Enabling fastmath must
+  // preserve non-unit alpha by selecting the accurate FP32 path.
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(
+      kOrtSessionOptionsMlasGemmFastMathArm64Bfloat16, "1"));
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Config(so).ConfigEps(std::move(execution_providers)).RunWithConfig();
 }
 
 TEST(MathOpTest, MatMulInt32Type_FastMath) {
@@ -302,4 +481,4 @@ TEST(MathOpTest, MatMulUint64Type_DisableFastMath) {
 
 }  // namespace test
 }  // namespace onnxruntime
-#endif  // defined(__aarch64__) && defined(__linux__)
+#endif  // MLAS_SBGEMM_AVAILABLE

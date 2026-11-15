@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -657,6 +658,20 @@ public class InferenceTest {
     assertEquals(providersSize, OrtEnvironment.getAvailableProviders().size());
   }
 
+  @SuppressWarnings("deprecation")
+  @Test
+  public void testRemovedACLProvider() throws OrtException {
+    assertFalse(OrtEnvironment.getAvailableProviders().contains(OrtProvider.ACL));
+    try (SessionOptions options = new SessionOptions()) {
+      for (boolean enableFastMath : new boolean[] {false, true}) {
+        OrtException exception =
+            assertThrows(OrtException.class, () -> options.addACL(enableFastMath));
+        assertEquals(OrtErrorCode.ORT_INVALID_ARGUMENT, exception.getCode());
+        assertTrue(exception.getMessage().contains("ACL execution provider has been removed"));
+      }
+    }
+  }
+
   @Test
   public void testSymbolicDimensionAssignment() throws OrtException {
     // model takes 1x5 input of fixed type, echoes back
@@ -694,12 +709,6 @@ public class InferenceTest {
   }
 
   @Test
-  @EnabledIfSystemProperty(named = "USE_ROCM", matches = "1")
-  public void testROCM() throws OrtException {
-    runProvider(OrtProvider.ROCM);
-  }
-
-  @Test
   @EnabledIfSystemProperty(named = "USE_TENSORRT", matches = "1")
   public void testTensorRT() throws OrtException {
     runProvider(OrtProvider.TENSOR_RT);
@@ -723,6 +732,18 @@ public class InferenceTest {
   @DisabledOnOs(value = OS.WINDOWS)
   public void testDNNL() throws OrtException {
     runProvider(OrtProvider.DNNL);
+  }
+
+  @Test
+  @EnabledIfSystemProperty(named = "USE_MIGRAPHX", matches = "1")
+  public void testMIGRAPHX() throws OrtException {
+    runProvider(OrtProvider.MI_GRAPH_X);
+  }
+
+  @Test
+  @EnabledIfSystemProperty(named = "USE_NNAPI", matches = "1")
+  public void testNNAPI() throws OrtException {
+    runProvider(OrtProvider.NNAPI);
   }
 
   @Test
@@ -2114,15 +2135,6 @@ public class InferenceTest {
           options.setMemoryPatternOptimization(false);
           options.setExecutionMode(ExecutionMode.SEQUENTIAL);
           options.addDirectML(0);
-          break;
-        case ACL:
-          options.addACL(false);
-          break;
-        case ARM_NN:
-          options.addArmNN(false);
-          break;
-        case ROCM:
-          options.addROCM();
           break;
         case CORE_ML:
           options.addCoreML();

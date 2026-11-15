@@ -1,3 +1,9 @@
+# --------------------------------------------------------------
+# Main Windows CI stage: builds ONNX Runtime, runs tests,
+# performs CMake install, and packages C-API (and optionally Java/Node.js) artifacts.
+# Triggered as part of the overall CI pipeline.
+# --------------------------------------------------------------
+
 parameters:
 - name: DoCompliance
   displayName: Run Compliance Tasks?
@@ -40,6 +46,17 @@ parameters:
   type: string
   default: ''
 
+- name: PreReleaseVersionSuffixString
+  displayName: Suffix added to pre-release package version. Only used if IsReleaseBuild is true. Denotes the type of pre-release package.
+  type: string
+  values:
+  - rc
+  - none
+
+- name: PreReleaseVersionSuffixNumber
+  displayName: Number added to pre-release package version. Only used if IsReleaseBuild is true. Denotes the sequence of a pre-release package.
+  type: number
+
 # for inference packages '', for training packages '-training'
 # used for drop-extra and c api artifacts (onnxruntime-win-* or onnxrutime-training-win-*)
 - name: artifact_name_suffix
@@ -62,10 +79,10 @@ parameters:
 
 - name: CudaVersion
   type: string
-  default: '11.8'
+  default: '12.8'
   values:
-      - 11.8
-      - 12.2
+      - 12.8
+      - 13.0
 
 - name: SpecificArtifact
   displayName: Use Specific Artifact
@@ -89,56 +106,83 @@ stages:
     ${{ else }}:
       buildJavaParameter: ''
     ${{ if eq(parameters['UseIncreasedTimeoutForTests'], 'true') }}:
-      timeoutParameter: '--test_all_timeout 72000'
+      timeoutParameter: '--ctest_timeout 72000'
     ${{ else }}:
       timeoutParameter: ''
   jobs:
   - job: Windows_Packaging_${{ parameters.stage_name_suffix }}
     workspace:
       clean: all
+    templateContext:
+      sdl:
+        codeSignValidation:
+          enabled: true
+          break: false
+        psscriptanalyzer:
+          enabled: true
+        binskim:
+          enabled: true
+          scanOutputDirectoryOnly: true
+      outputs:
+      # Main C-API artifact (the .zip)
+      - output: pipelineArtifact
+        targetPath: $(Build.ArtifactStagingDirectory)
+        artifactName: 'onnxruntime${{ parameters.artifact_name_suffix }}-win-${{ parameters.packageName }}'
+
+      # Java binaries (if built)
+      - ${{ if eq(parameters.buildJava, 'true') }}:
+        - output: pipelineArtifact
+          targetPath: $(Build.BinariesDirectory)\onnxruntime-java-win-${{ parameters.msbuildPlatform }}
+          artifactName: 'drop-onnxruntime-java-win-${{ parameters.packageName }}${{parameters.artifact_name_suffix}}'
+      # GPU build stages test artifacts for later GPU testing
+      - ${{ if contains(parameters.ort_build_pool_name, 'GPU') }}:
+          - output: pipelineArtifact
+            targetPath: $(Agent.TempDirectory)/RelWithDebInfo
+            artifactName: 'Windows_Packaging_${{ parameters.stage_name_suffix }}_build_artifacts'
+
     ${{ if contains(parameters.ort_build_pool_name, 'GPU') }}:
-      pool: onnxruntime-Win-CPU-2022
+      pool:
+        name: onnxruntime-Win-CPU-2022
+        os: windows
     ${{ else }}:
-      pool: ${{ parameters.ort_build_pool_name }}
+      pool:
+        name: ${{ parameters.ort_build_pool_name }}
+        os: windows
     ${{ if eq(parameters['UseIncreasedTimeoutForTests'], 'true') }}:
       timeoutInMinutes: 1200
     ${{ else }}:
       timeoutInMinutes: 360
 
     steps:
+      # 1. Source checkout
+      - template: jobs/checkout-and-git-redirect.yml
 
-      - checkout: self
-        clean: true
-        submodules: none
+      # 2. Install build tools (VS, CMake, etc.)
+      - template: setup-build-tools.yml
+        parameters:
+          host_cpu_arch: 'x64'
 
-      - task: UsePythonVersion@0
-        inputs:
-          versionSpec: '3.12'
-          addToPath: true
-          architecture: ${{ parameters.buildArch }}
-
-      - template: telemetry-steps.yml
-
-      # The private ADO project
-      - ${{ if eq(variables['System.CollectionId'], 'bc038106-a83b-4dab-9dd3-5a41bc58f34c') }}:
-        - task: PipAuthenticate@1
-          displayName: 'Pip Authenticate'
-          inputs:
-            artifactFeeds: 'Lotus'
-
+      # 3. Optional: Java JDK
       - ${{ if eq(parameters['buildJava'], 'true') }}:
+        # Download and install JDK 17 explicitly instead of relying on a
+        # preinstalled JDK, which is no longer guaranteed to be present on the
+        # agent pool image.
+        - powershell: |
+            $jdkUrl = "https://aka.ms/download-jdk/microsoft-jdk-17-windows-${{ parameters.buildArch }}.zip"
+            $jdkZip = "$(Agent.TempDirectory)\microsoft-jdk-17-windows-${{ parameters.buildArch }}.zip"
+            Write-Host "Downloading JDK 17 from $jdkUrl"
+            Invoke-WebRequest -Uri $jdkUrl -OutFile $jdkZip
+          displayName: 'Download Microsoft Build of OpenJDK 17'
         - task: JavaToolInstaller@0
           inputs:
             versionSpec: "17"
             jdkArchitectureOption: ${{ parameters.buildArch }}
-            jdkSourceOption: 'PreInstalled'
+            jdkSourceOption: 'LocalDirectory'
+            jdkFile: '$(Agent.TempDirectory)\microsoft-jdk-17-windows-${{ parameters.buildArch }}.zip'
+            jdkDestinationDirectory: '$(Agent.ToolsDirectory)\jdk17'
+            cleanDestinationDirectory: true
 
-
-      - task: NodeTool@0
-        condition: and(succeeded(), eq('${{ parameters.buildNodejs}}', true))
-        inputs:
-          versionSpec: '20.x'
-
+      # 4. Optional: Download GPU libraries (CUDA, TRT)
       - ${{ if ne(parameters.CudaVersion, '') }}:
         - template: jobs/download_win_gpu_library.yml
           parameters:
@@ -149,36 +193,63 @@ stages:
               DownloadCUDA: true
               DownloadTRT: true
 
+      # 5. Set version variables (e.g., OnnxRuntimeVersion, commit hash)
       - template: set-version-number-variables-step.yml
 
-      - script: python -m pip install -r $(Build.SourcesDirectory)\tools\ci_build\github\linux\python\requirements.txt
+      - template: setup-vcpkg-cache.yml
 
-      - task: PythonScript@0
-        displayName: 'Generate cmake config'
-        inputs:
-          scriptPath: '$(Build.SourcesDirectory)\tools\ci_build\build.py'
-          arguments: '--parallel 16 --use_vcpkg --use_vcpkg_ms_internal_asset_cache --config RelWithDebInfo --use_binskim_compliant_compile_flags --enable_lto --disable_rtti --build_dir $(Build.BinariesDirectory) --skip_submodule_sync --build_shared_lib --update --build --cmake_generator "$(VSGenerator)" --enable_onnx_tests $(TelemetryOption) ${{ parameters.buildparameter }} $(timeoutParameter) $(buildJavaParameter)'
-          workingDirectory: '$(Build.BinariesDirectory)'
+      # 6. Install Python dependencies for build scripts
+      - script: python -m pip install -r $(Build.SourcesDirectory)\tools\ci_build\github\windows\python\requirements.txt
 
+      # 7. Assemble common build arguments
+      - template: set-variable.yml
+        parameters:
+          name: commonBuildPyArgs
+          value: >-
+            --config RelWithDebInfo
+            --parallel
+            --use_vcpkg
+            --use_vcpkg_ms_internal_asset_cache
+            --use_binskim_compliant_compile_flags
+            --enable_lto
+            --disable_rtti
+            --skip_submodule_sync
+            --build_shared_lib
+            --update --build
+            --cmake_generator "$(VSGenerator)"
+            --enable_onnx_tests
+            $(TelemetryOption)
+            ${{ parameters.buildparameter }}
+            $(timeoutParameter)
+            $(buildJavaParameter)
 
-      # For CPU job, tests are run in the same machine as building
+      # 8. Build (special handling for arm64x, otherwise generic)
+      - ${{ if eq(parameters.msbuildPlatform, 'arm64x') }}:
+        - template: build-win-arm64x-steps.yml
+          parameters:
+            buildDirectory: '$(Build.BinariesDirectory)'
+            additionalBuildPyArgs: '$(commonBuildPyArgs)'
+
+      - ${{ else }}:
+        - task: PythonScript@0
+          displayName: 'Generate build system and build'
+          inputs:
+            scriptPath: '$(Build.SourcesDirectory)\tools\ci_build\build.py'
+            arguments: '$(commonBuildPyArgs) --build_dir $(Build.BinariesDirectory)'
+            workingDirectory: '$(Build.BinariesDirectory)'
+
+      # 9. Java build (if enabled)
       - ${{ if eq(parameters.buildJava, 'true') }}:
+        - template: setup-maven.yml
         - template: make_java_win_binaries.yml
           parameters:
             msbuildPlatform: ${{ parameters.msbuildPlatform }}
             java_artifact_id: ${{ parameters.java_artifact_id }}
-            ${{ if or(contains(parameters.buildparameter, 'use_cuda'), contains(parameters.buildparameter, 'use_tensorrt')) }}:
-            # When it is a GPU build, we only assemble the java binaries, testing will be done in the later stage with GPU machine
-              buildOnly: true
-            ${{ else }}:
-              buildOnly: false
+            PreReleaseVersionSuffixString: ${{ parameters.PreReleaseVersionSuffixString }}
+            PreReleaseVersionSuffixNumber: ${{ parameters.PreReleaseVersionSuffixNumber }}
+            buildOnly: true
 
-        - task: 1ES.PublishPipelineArtifact@1
-          displayName: 'Publish Java temp binaries'
-          inputs:
-            targetPath: '$(Build.BinariesDirectory)\onnxruntime-java-win-${{ parameters.msbuildPlatform }}'
-            artifactName: 'drop-onnxruntime-java-win-${{ parameters.packageName }}${{parameters.artifact_name_suffix}}'
-        # All GPU builds will be tested in the next stage with GPU machine
+      # 10. Run tests (on CPU) or stage test binaries for later GPU runs
       - ${{ if contains(parameters.ort_build_pool_name, 'CPU') }}:
         - task: PythonScript@0
           displayName: 'test'
@@ -188,6 +259,7 @@ stages:
             arguments: '--config RelWithDebInfo --use_binskim_compliant_compile_flags --enable_lto --disable_rtti --build_dir $(Build.BinariesDirectory) --skip_submodule_sync --build_shared_lib --test --cmake_generator "$(VSGenerator)" --enable_onnx_tests  $(TelemetryOption) ${{ parameters.buildparameter }}'
             workingDirectory: '$(Build.BinariesDirectory)'
       - ${{ else }}:
+        # For GPU builds, copy necessary test files to a temporary location for later execution
         - powershell: |
             New-Item $(Agent.TempDirectory)/RelWithDebInfo -Force -ItemType Directory
             Copy-Item -Path "$(Build.BinariesDirectory)/RelWithDebInfo/CTestTestfile.cmake" -Destination $(Agent.TempDirectory)/RelWithDebInfo/ -Force
@@ -209,17 +281,14 @@ stages:
             displayName: 'Copy java pad and folder for java test'
             workingDirectory: '$(Build.BinariesDirectory)'
 
-        - task: 1ES.PublishPipelineArtifact@1
-          inputs:
-            targetPath: '$(Agent.TempDirectory)/RelWithDebInfo'
-            artifactName: 'Windows_Packaging_${{ parameters.stage_name_suffix }}_build_artifacts'
-
+      # 11. List built DLLs for debugging
       - script: |
           dir *.dll
           mkdir $(Build.ArtifactStagingDirectory)\testdata
         workingDirectory: '$(Build.BinariesDirectory)/RelWithDebInfo/RelWithDebInfo'
         displayName: 'List built DLLs'
 
+      # 12. Package the C-API artifact using the dedicated template
       - template: c-api-artifacts-package-and-publish-steps-windows.yml
         parameters:
           buildConfig: RelWithDebInfo
@@ -228,6 +297,7 @@ stages:
           commitId: $(OnnxRuntimeGitCommitHash)
           DoEsrp: ${{ parameters.DoEsrp }}
 
+      # 13. Optional: Node.js bindings packaging
       - ${{ if eq(parameters.buildNodejs, true) }}:
         - template: nodejs-artifacts-package-and-publish-steps-windows.yml
           parameters:
@@ -235,6 +305,7 @@ stages:
             artifactName: 'drop-onnxruntime-nodejs-win-${{ parameters.packageName }}${{ parameters.artifact_name_suffix }}'
             DoEsrp: ${{ parameters.DoEsrp }}
 
+      # 14. Copy custom operator library (for testing) if x64
       - task: CopyFiles@2
         displayName: 'Copy custom_op_library to: $(Build.ArtifactStagingDirectory)'
         condition: and(succeeded(), eq('${{ parameters.packageName}}', 'x64'))
@@ -242,93 +313,3 @@ stages:
           SourceFolder: '$(Build.BinariesDirectory)\RelWithDebInfo\RelWithDebInfo'
           Contents: 'custom_op_library.dll'
           TargetFolder: '$(Build.ArtifactStagingDirectory)/testdata'
-- ${{ if contains(parameters.ort_build_pool_name, 'GPU') }}:
-  - stage: Windows_Packaging_${{ parameters.stage_name_suffix }}_Testing
-    dependsOn: Windows_Packaging_${{ parameters.stage_name_suffix }}
-    jobs:
-    - job: Windows_Packaging_${{ parameters.stage_name_suffix }}_Testing
-      workspace:
-        clean: all
-      pool: ${{ parameters.ort_build_pool_name }}
-      timeoutInMinutes: 180
-      steps:
-
-        - checkout: self
-          clean: true
-          submodules: none
-
-        - template: flex-downloadPipelineArtifact.yml
-          parameters:
-            ArtifactName: "Windows_Packaging_${{ parameters.stage_name_suffix }}_build_artifacts"
-            StepName: 'Download Pipeline Artifact - Windows GPU Packages Build'
-            TargetPath: '$(Build.BinariesDirectory)/RelWithDebInfo/'
-            SpecificArtifact: ${{ parameters.SpecificArtifact }}
-            BuildId: ${{ parameters.BuildId }}
-
-        - powershell: |
-            tree /f
-            $drive = (Get-Location).Drive.Name
-            $file = 'CTestTestfile.cmake'
-            (Get-Content $file ) -replace 'C:\\a', -join($drive, ':\\a') | Set-Content $file
-            (Get-Content $file ) -replace 'C:/a', -join($drive, ':/a') | Set-Content $file
-          displayName: 'List built files and update CTestTestfile.cmake drive letter'
-          workingDirectory: '$(Build.BinariesDirectory)/RelWithDebInfo/'
-
-        - template: telemetry-steps.yml
-
-        - template: set-version-number-variables-step.yml
-
-        - ${{ if eq(parameters['buildJava'], 'true') }}:
-          - task: JavaToolInstaller@0
-            inputs:
-              versionSpec: "17"
-              jdkArchitectureOption: ${{ parameters.buildArch }}
-              jdkSourceOption: 'PreInstalled'
-
-        - task: UsePythonVersion@0
-          inputs:
-            versionSpec: '3.12'
-            addToPath: true
-            architecture: ${{ parameters.buildArch }}
-
-        # The private ADO project
-        - ${{ if eq(variables['System.CollectionId'], 'bc038106-a83b-4dab-9dd3-5a41bc58f34c') }}:
-          - task: PipAuthenticate@1
-            displayName: 'Pip Authenticate'
-            inputs:
-              artifactFeeds: 'Lotus'
-
-        - task: NodeTool@0
-          condition: and(succeeded(), eq('${{ parameters.buildNodejs}}', true))
-          inputs:
-            versionSpec: '20.x'
-
-        - ${{ if ne(parameters.CudaVersion, '') }}:
-          - template: jobs/download_win_gpu_library.yml
-            parameters:
-              CudaVersion: ${{ parameters.CudaVersion }}
-              ${{ if contains(parameters.buildparameter, 'use_cuda') }}:
-                DownloadCUDA: true
-              ${{ if contains(parameters.buildparameter, 'use_tensorrt') }}:
-                DownloadCUDA: true
-                DownloadTRT: true
-
-        - powershell: |
-            Write-Host "##vso[task.prependpath]C:\Program Files (x86)\dotnet"
-          displayName: 'Append dotnet x86  Directory to PATH'
-          condition: and(succeeded(), eq('${{ parameters.buildArch}}', 'x86'))
-
-        - task: PythonScript@0
-          displayName: 'test'
-          condition: and(succeeded(), eq('${{ parameters.runTests}}', true))
-          inputs:
-            scriptPath: '$(Build.SourcesDirectory)\tools\ci_build\build.py'
-            arguments: '--config RelWithDebInfo --use_binskim_compliant_compile_flags --enable_lto --disable_rtti --build_dir $(Build.BinariesDirectory) --skip_submodule_sync --build_shared_lib --test --enable_onnx_tests  $(TelemetryOption) '
-            workingDirectory: '$(Build.BinariesDirectory)'
-# Previous stage only assembles the java binaries, testing will be done in this stage with GPU machine
-        - ${{ if eq(parameters.buildJava, 'true') }}:
-          - template: make_java_win_binaries.yml
-            parameters:
-              msbuildPlatform: ${{ parameters.msbuildPlatform }}
-              java_artifact_id: ${{ parameters.java_artifact_id }}
-              buildOnly: false

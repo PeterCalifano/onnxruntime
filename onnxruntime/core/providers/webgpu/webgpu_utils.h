@@ -4,12 +4,32 @@
 #pragma once
 
 #include <cstdint>
+#include <initializer_list>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
 #include "core/common/common.h"
 #include "core/framework/tensor.h"
 #include "core/framework/tensor_shape.h"
+#include "core/providers/webgpu/webgpu_external_header.h"
+#include "core/providers/webgpu/nn/fuse_utils.h"
 
 namespace onnxruntime {
 namespace webgpu {
+
+class ShaderVariableHelper;
+
+template <typename T>
+inline T CeilDiv(T numerator, T denominator) {
+  static_assert(std::is_integral_v<T>, "CeilDiv requires integral operands.");
+  ORT_ENFORCE(denominator > 0, "CeilDiv requires a positive denominator.");
+  if constexpr (std::is_signed_v<T>) {
+    ORT_ENFORCE(numerator >= 0, "CeilDiv requires a nonnegative numerator.");
+  }
+  return numerator / denominator + (numerator % denominator != 0);
+}
 
 /**
  * Returns the maximum number of components `N` to be used as `vecN` for the given size.
@@ -88,6 +108,60 @@ inline Tensor CreateTensorView(const Tensor& tensor, MLDataType new_data_type, c
               byte_size, " and the byte size of the new tensor is ", new_byte_size);
   return {new_data_type, new_shape, const_cast<void*>(tensor.DataRaw()), tensor.Location()};
 }
+
+/**
+ * Configuration for Split-K optimization (Conv|MatMul).
+ */
+class SplitKConfig {
+ public:
+  SplitKConfig() = default;
+  SplitKConfig(
+      uint32_t max_batch_size,
+      uint32_t split_dim_inner,
+      uint32_t min_dim_inner_with_split_k,
+      std::initializer_list<std::pair<uint32_t, double>> configs_per_dim_inner_range);
+
+  bool UseSplitK(
+      bool is_vec4, ActivationKind activation_kind, uint64_t batch_size,
+      uint64_t dim_a_outer, uint64_t dim_b_outer, uint64_t dim_inner,
+      bool is_channels_last = true) const;
+
+  uint32_t GetSplitDimInner() const;
+
+ private:
+  bool enable_split_k_ = false;
+  uint32_t split_dim_inner_ = 0;
+  uint32_t min_dim_inner_with_split_k_ = 0;
+  uint32_t max_batch_size_ = 0;
+
+  uint32_t GetMaxDimInnerWithSplitK() const;
+
+  struct ConfigAtRange {
+    ConfigAtRange(uint32_t max_dim_inner, double rate);
+    uint32_t max_dim_inner_with_rate = 0;
+    double max_dim_a_outer_x_dim_b_outer_x_batch_size_divides_dim_inner = 0.0;
+  };
+  std::vector<ConfigAtRange> configs_per_dim_inner_range_;
+};
+
+SplitKConfig CreateSplitKConfig(const wgpu::AdapterInfo& adapter_info);
+SplitKConfig CreateSplitKConfig(std::string_view vendor, std::string_view architecture);
+
+/**
+ * Generates WGSL (WebGPU Shading Language) code for performing an atomic add operation
+ * on a non-integer value (e.g., floating-point) in a shader.
+ *
+ * Since WGSL natively supports atomic operations only on integer types, this function
+ * generates code that emulates atomic addition for non-integer types using a compare-and-swap loop.
+ *
+ * @param output        A reference to the ShaderVariableHelper representing the atomic variable
+ *                      to be updated. This encapsulates the variable's name and access logic.
+ * @param offset        The offset or index within the atomic variable where the operation is applied.
+ * @param output_type   The WGSL type of the value being added (e.g., "f32").
+ * @param add_value     The expression or variable representing the value to add.
+ * @return              A string containing the generated WGSL code for the atomic add operation.
+ */
+std::string GenerateAtomicAddNonIntegerCode(const ShaderVariableHelper& output, const std::string& offset, const std::string& output_type, const std::string& add_value);
 
 }  // namespace webgpu
 }  // namespace onnxruntime

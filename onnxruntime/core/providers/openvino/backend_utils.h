@@ -11,7 +11,6 @@
 #include <vector>
 #include <string>
 #include <string_view>
-
 #include "core/session/onnxruntime_cxx_api.h"
 #include "core/providers/openvino/contexts.h"
 #include "core/providers/openvino/ov_interface.h"
@@ -37,7 +36,7 @@ struct ParameterShape {
     std::transform(ort_shape.begin(), ort_shape.end(), ov_shape.begin(), [](int64_t dim) {
       return dim == -1 ? ov::Dimension::dynamic() : ov::Dimension(dim);
     });
-    return ov::PartialShape(ov_shape);
+    return ov::PartialShape(std::move(ov_shape));
   }
 
   static ort_shape_t ToOrtShape(const ov::PartialShape& ov_shape) {
@@ -72,12 +71,16 @@ namespace backend_utils {
 
 bool IsDebugEnabled();
 
+std::string GetPerfCountDumpPath();
+
 // Internal diagnostic function.
 bool IsCILogEnabled();
 
 int GetFirstAvailableDevice(SessionContext& session_context);
 
 void FillOutputsWithConstantData(std::shared_ptr<ov::Node> node, Ort::UnownedValue& out_tensor);
+
+std::shared_ptr<OVNetwork> Set_Layout(std::shared_ptr<OVNetwork> ov_model, const layout_t& layout);
 
 template <typename T>
 void FillOutputHelper(Ort::UnownedValue& out_tensor, std::shared_ptr<ov::Node> node);
@@ -97,15 +100,10 @@ CreateOVModel(std::string&& model,
               const SessionContext& session_context,
               std::map<std::string, std::shared_ptr<ov::Node>>& const_outputs_map);
 
-void CreateOVTensors(const std::string& device_name,
-                     SharedContext::SharedWeights::Metadata::Map& metadata_map,
-                     SharedContext::SharedWeights::WeightsFile& weights);
-void DestroyOVTensors(SharedContext::SharedWeights::Metadata::Map& metadata_map);
-
 void printPerformanceCounts(const std::vector<OVProfilingInfo>& performanceMap,
-                            std::ostream& stream, std::string deviceName);
+                            std::ostream& stream);
 
-void printPerformanceCounts(OVInferRequestPtr request, std::ostream& stream, std::string deviceName);
+void printPerformanceCounts(OVInferRequestPtr request, std::ostream& stream);
 
 bool IsModelStreamXML(std::istream& model_stream);
 

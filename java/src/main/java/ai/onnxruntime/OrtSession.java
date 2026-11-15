@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019, 2024, Oracle and/or its affiliates. All rights reserved.
+ * Copyright (c) 2019, 2025, Oracle and/or its affiliates. All rights reserved.
  * SPDX-FileCopyrightText: Copyright 2024 Arm Limited and/or its affiliates <open-source-office@arm.com>
  * Licensed under the MIT License.
  */
@@ -8,7 +8,6 @@ package ai.onnxruntime;
 import ai.onnxruntime.providers.CoreMLFlags;
 import ai.onnxruntime.providers.NNAPIFlags;
 import ai.onnxruntime.providers.OrtCUDAProviderOptions;
-import ai.onnxruntime.providers.OrtFlags;
 import ai.onnxruntime.providers.OrtTensorRTProviderOptions;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -59,7 +58,27 @@ public class OrtSession implements AutoCloseable {
 
   private OnnxModelMetadata metadata;
 
+  private final SessionOptions.EpContextDataReadCallbackRegistration
+      epContextDataReadCallbackRegistration;
+
   private boolean closed = false;
+
+  @FunctionalInterface
+  private interface NativeSessionCreator {
+    long create(long optionsHandle) throws OrtException;
+  }
+
+  private static final class SessionCreationResult {
+    private final long nativeHandle;
+    private final SessionOptions.EpContextDataReadCallbackRegistration callbackRegistration;
+
+    private SessionCreationResult(
+        long nativeHandle,
+        SessionOptions.EpContextDataReadCallbackRegistration callbackRegistration) {
+      this.nativeHandle = nativeHandle;
+      this.callbackRegistration = callbackRegistration;
+    }
+  }
 
   /**
    * Create a session loading the model from disk.
@@ -73,8 +92,11 @@ public class OrtSession implements AutoCloseable {
   OrtSession(OrtEnvironment env, String modelPath, OrtAllocator allocator, SessionOptions options)
       throws OrtException {
     this(
-        createSession(
-            OnnxRuntime.ortApiHandle, env.getNativeHandle(), modelPath, options.getNativeHandle()),
+        createSessionWithOptionsSnapshot(
+            options,
+            optionsHandle ->
+                createSession(
+                    OnnxRuntime.ortApiHandle, env.getNativeHandle(), modelPath, optionsHandle)),
         allocator);
   }
 
@@ -90,8 +112,11 @@ public class OrtSession implements AutoCloseable {
   OrtSession(OrtEnvironment env, byte[] modelArray, OrtAllocator allocator, SessionOptions options)
       throws OrtException {
     this(
-        createSession(
-            OnnxRuntime.ortApiHandle, env.getNativeHandle(), modelArray, options.getNativeHandle()),
+        createSessionWithOptionsSnapshot(
+            options,
+            optionsHandle ->
+                createSession(
+                    OnnxRuntime.ortApiHandle, env.getNativeHandle(), modelArray, optionsHandle)),
         allocator);
   }
 
@@ -110,14 +135,39 @@ public class OrtSession implements AutoCloseable {
       OrtEnvironment env, ByteBuffer modelBuffer, OrtAllocator allocator, SessionOptions options)
       throws OrtException {
     this(
-        createSession(
-            OnnxRuntime.ortApiHandle,
-            env.getNativeHandle(),
-            modelBuffer,
-            modelBuffer.position(),
-            modelBuffer.remaining(),
-            options.getNativeHandle()),
+        createSessionWithOptionsSnapshot(
+            options,
+            optionsHandle ->
+                createSession(
+                    OnnxRuntime.ortApiHandle,
+                    env.getNativeHandle(),
+                    modelBuffer,
+                    modelBuffer.position(),
+                    modelBuffer.remaining(),
+                    optionsHandle)),
         allocator);
+  }
+
+  // Native session creation may synchronously invoke EPContext callbacks. Snapshot options and
+  // callback ownership under synchronization, then invoke native creation outside the source lock.
+  private static SessionCreationResult createSessionWithOptionsSnapshot(
+      SessionOptions options, NativeSessionCreator creator) throws OrtException {
+    try (SessionOptions.NativeSessionOptionsSnapshot snapshot = options.createSnapshot()) {
+      long nativeHandle = creator.create(snapshot.getNativeHandle());
+      boolean wrapped = false;
+      try {
+        SessionCreationResult result =
+            new SessionCreationResult(
+                nativeHandle, snapshot.getEpContextDataReadCallbackRegistration());
+        snapshot.transferEpContextDataReadCallbackRegistration();
+        wrapped = true;
+        return result;
+      } finally {
+        if (!wrapped) {
+          closeSession(OnnxRuntime.ortApiHandle, nativeHandle);
+        }
+      }
+    }
   }
 
   /**
@@ -127,18 +177,31 @@ public class OrtSession implements AutoCloseable {
    * @param allocator The allocator to use.
    * @throws OrtException If the model's inputs, outputs or metadata could not be read.
    */
-  private OrtSession(long nativeHandle, OrtAllocator allocator) throws OrtException {
-    this.nativeHandle = nativeHandle;
+  private OrtSession(SessionCreationResult result, OrtAllocator allocator) throws OrtException {
+    this.nativeHandle = result.nativeHandle;
     this.allocator = allocator;
-    numInputs = getNumInputs(OnnxRuntime.ortApiHandle, nativeHandle);
-    inputNames =
-        new LinkedHashSet<>(
-            Arrays.asList(getInputNames(OnnxRuntime.ortApiHandle, nativeHandle, allocator.handle)));
-    numOutputs = getNumOutputs(OnnxRuntime.ortApiHandle, nativeHandle);
-    outputNames =
-        new LinkedHashSet<>(
-            Arrays.asList(
-                getOutputNames(OnnxRuntime.ortApiHandle, nativeHandle, allocator.handle)));
+    this.epContextDataReadCallbackRegistration = result.callbackRegistration;
+    boolean initialized = false;
+    try {
+      numInputs = getNumInputs(OnnxRuntime.ortApiHandle, nativeHandle);
+      inputNames =
+          new LinkedHashSet<>(
+              Arrays.asList(
+                  getInputNames(OnnxRuntime.ortApiHandle, nativeHandle, allocator.handle)));
+      numOutputs = getNumOutputs(OnnxRuntime.ortApiHandle, nativeHandle);
+      outputNames =
+          new LinkedHashSet<>(
+              Arrays.asList(
+                  getOutputNames(OnnxRuntime.ortApiHandle, nativeHandle, allocator.handle)));
+      initialized = true;
+    } finally {
+      if (!initialized) {
+        closeSession(OnnxRuntime.ortApiHandle, nativeHandle);
+        if (epContextDataReadCallbackRegistration != null) {
+          epContextDataReadCallbackRegistration.release();
+        }
+      }
+    }
   }
 
   /**
@@ -513,6 +576,9 @@ public class OrtSession implements AutoCloseable {
     if (!closed) {
       closeSession(OnnxRuntime.ortApiHandle, nativeHandle);
       closed = true;
+      if (epContextDataReadCallbackRegistration != null) {
+        epContextDataReadCallbackRegistration.release();
+      }
     } else {
       throw new IllegalStateException("Trying to close an already closed OrtSession.");
     }
@@ -604,7 +670,7 @@ public class OrtSession implements AutoCloseable {
   private native String endProfiling(long apiHandle, long nativeHandle, long allocatorHandle)
       throws OrtException;
 
-  private native void closeSession(long apiHandle, long nativeHandle) throws OrtException;
+  private static native void closeSession(long apiHandle, long nativeHandle);
 
   /**
    * Builds the {@link OnnxModelMetadata} for this session.
@@ -624,12 +690,115 @@ public class OrtSession implements AutoCloseable {
    * <p>Used to set the number of threads, optimisation level, computation backend and other
    * options.
    *
+   * <p>The order execution providers are added to an options instance is the order they will be
+   * considered for op node assignment, with the EP added first having priority. The CPU EP is a
+   * fallback and added by default.
+   *
    * <p>Modifying this after the session has been constructed will have no effect.
    *
    * <p>The SessionOptions object must not be closed until all sessions which use it are closed, as
    * otherwise it could release resources that are in use.
    */
   public static class SessionOptions implements AutoCloseable {
+
+    /**
+     * Supplies external EPContext data during session initialization.
+     *
+     * <p>The returned array is copied into memory owned by ONNX Runtime during the enclosing native
+     * operation. Do not modify or reuse its contents until that operation completes; concurrent
+     * modification can change the data being copied. Return a fresh array when the callback uses
+     * mutable shared storage. Returning {@code null} or throwing an exception fails the ONNX
+     * Runtime operation without falling back to filesystem access.
+     *
+     * <p>ONNX Runtime may invoke this callback concurrently from multiple threads. Implementations
+     * must synchronize access to shared state.
+     *
+     * <p>Session creation uses a snapshot of the source {@link SessionOptions}. Replacing or
+     * clearing the callback on those options from inside this callback does not affect the
+     * in-progress creation. Closing the source options while creation is in progress is rejected.
+     */
+    @FunctionalInterface
+    public interface EpContextDataReadCallback {
+      /**
+       * Reads one complete named EPContext payload.
+       *
+       * @param name The logical UTF-8 data identifier stored in the EPContext node.
+       * @return The payload. A zero-length array represents an empty payload.
+       * @throws Exception If the payload cannot be read.
+       */
+      byte[] read(String name) throws Exception;
+    }
+
+    static final class EpContextDataReadCallbackRegistration {
+      private final long nativeHandle;
+      private int referenceCount = 1;
+
+      private EpContextDataReadCallbackRegistration(long nativeHandle) {
+        this.nativeHandle = nativeHandle;
+      }
+
+      synchronized void retain() {
+        if (referenceCount == 0) {
+          throw new IllegalStateException("EPContext data read callback is already released.");
+        }
+        referenceCount++;
+      }
+
+      synchronized void release() {
+        if (referenceCount == 0) {
+          throw new IllegalStateException("EPContext data read callback is already released.");
+        }
+        referenceCount--;
+        if (referenceCount == 0) {
+          releaseEpContextDataCallback(nativeHandle);
+        }
+      }
+
+      synchronized int getReferenceCount() {
+        return referenceCount;
+      }
+    }
+
+    static final class NativeSessionOptionsSnapshot implements AutoCloseable {
+      private final SessionOptions owner;
+      private final long nativeHandle;
+      private final EpContextDataReadCallbackRegistration callbackRegistration;
+      private boolean callbackRegistrationTransferred;
+      private boolean closed;
+
+      private NativeSessionOptionsSnapshot(
+          SessionOptions owner,
+          long nativeHandle,
+          EpContextDataReadCallbackRegistration callbackRegistration) {
+        this.owner = owner;
+        this.nativeHandle = nativeHandle;
+        this.callbackRegistration = callbackRegistration;
+      }
+
+      long getNativeHandle() {
+        return nativeHandle;
+      }
+
+      EpContextDataReadCallbackRegistration getEpContextDataReadCallbackRegistration() {
+        return callbackRegistration;
+      }
+
+      void transferEpContextDataReadCallbackRegistration() {
+        callbackRegistrationTransferred = true;
+      }
+
+      @Override
+      public void close() {
+        if (!closed) {
+          owner.closeOptions(OnnxRuntime.ortApiHandle, nativeHandle);
+          if (!callbackRegistrationTransferred && callbackRegistration != null) {
+            callbackRegistration.release();
+          }
+          owner.releaseSnapshot();
+          closed = true;
+        }
+      }
+    }
 
     /**
      * The optimisation level to use. Needs to be kept in sync with the GraphOptimizationLevel enum
@@ -717,6 +886,9 @@ public class OrtSession implements AutoCloseable {
 
     private final Map<String, String> configEntries;
 
+    private EpContextDataReadCallbackRegistration epContextDataReadCallbackRegistration;
+    private int activeSnapshots;
+
     private boolean closed = false;
 
     /** Create an empty session options. */
@@ -726,11 +898,19 @@ public class OrtSession implements AutoCloseable {
       configEntries = new LinkedHashMap<String, String>();
     }
 
-    /** Closes the session options, releasing any memory acquired. */
+    /**
+     * Closes the session options, releasing any memory acquired.
+     *
+     * @throws IllegalStateException If a native operation is currently using an options snapshot.
+     */
     @Override
-    public void close() {
+    public synchronized void close() {
       if (!closed) {
-        if (customLibraryHandles.size() > 0) {
+        if (activeSnapshots != 0) {
+          throw new IllegalStateException(
+              "Cannot close SessionOptions while a native operation is using a snapshot.");
+        }
+        if (!customLibraryHandles.isEmpty()) {
           long[] longArray = new long[customLibraryHandles.size()];
           for (int i = 0; i < customLibraryHandles.size(); i++) {
             longArray[i] = customLibraryHandles.get(i);
@@ -739,6 +919,10 @@ public class OrtSession implements AutoCloseable {
         }
         closeOptions(OnnxRuntime.ortApiHandle, nativeHandle);
         closed = true;
+        if (epContextDataReadCallbackRegistration != null) {
+          epContextDataReadCallbackRegistration.release();
+          epContextDataReadCallbackRegistration = null;
+        }
       } else {
         throw new IllegalStateException("Trying to close a closed SessionOptions.");
       }
@@ -758,6 +942,96 @@ public class OrtSession implements AutoCloseable {
      */
     long getNativeHandle() {
       return nativeHandle;
+    }
+
+    /**
+     * Registers a callback that supplies external EPContext data during session initialization.
+     *
+     * <p>The callback and its captured state are retained until these options and every session or
+     * model compilation options created from them are closed. Replacing or clearing the callback
+     * does not affect existing sessions or compilation options. If registration fails, the
+     * previously registered callback remains unchanged.
+     *
+     * <p>The Java binding retains {@code maxDataSize} in the callback state and checks the returned
+     * array before allocating the native output buffer. The native API stores only the callback and
+     * state; this limit does not constrain allocations made inside the Java callback.
+     *
+     * @param callback The callback that supplies named data.
+     * @param maxDataSize A finite maximum payload size in bytes. Must be greater than zero. A
+     *     callback result larger than this limit fails the ONNX Runtime operation.
+     * @throws OrtException If native registration fails.
+     * @throws IllegalArgumentException If {@code maxDataSize} is not positive.
+     * @throws NullPointerException If {@code callback} is null.
+     */
+    public synchronized void setEpContextDataReadCallback(
+        EpContextDataReadCallback callback, long maxDataSize) throws OrtException {
+      checkClosed();
+      Objects.requireNonNull(callback, "callback must not be null");
+      if (maxDataSize <= 0) {
+        throw new IllegalArgumentException("maxDataSize must be greater than zero");
+      }
+
+      EpContextDataReadCallbackRegistration registration =
+          setEpContextDataReadCallback(
+              OnnxRuntime.ortApiHandle, nativeHandle, callback, maxDataSize);
+      EpContextDataReadCallbackRegistration previous = epContextDataReadCallbackRegistration;
+      epContextDataReadCallbackRegistration = registration;
+      if (previous != null) {
+        previous.release();
+      }
+    }
+
+    /**
+     * Clears the EPContext data read callback.
+     *
+     * <p>Existing sessions and model compilation options retain their callback snapshot.
+     *
+     * @throws OrtException If native registration fails.
+     */
+    public synchronized void clearEpContextDataReadCallback() throws OrtException {
+      checkClosed();
+      clearEpContextDataReadCallback(OnnxRuntime.ortApiHandle, nativeHandle);
+      if (epContextDataReadCallbackRegistration != null) {
+        epContextDataReadCallbackRegistration.release();
+        epContextDataReadCallbackRegistration = null;
+      }
+    }
+
+    synchronized NativeSessionOptionsSnapshot createSnapshot() throws OrtException {
+      checkClosed();
+      long snapshotHandle = cloneOptions(OnnxRuntime.ortApiHandle, nativeHandle);
+      boolean retained = false;
+      boolean created = false;
+      try {
+        if (epContextDataReadCallbackRegistration != null) {
+          epContextDataReadCallbackRegistration.retain();
+          retained = true;
+        }
+        NativeSessionOptionsSnapshot snapshot =
+            new NativeSessionOptionsSnapshot(
+                this, snapshotHandle, epContextDataReadCallbackRegistration);
+        activeSnapshots++;
+        created = true;
+        return snapshot;
+      } finally {
+        if (!created) {
+          closeOptions(OnnxRuntime.ortApiHandle, snapshotHandle);
+          if (retained) {
+            epContextDataReadCallbackRegistration.release();
+          }
+        }
+      }
+    }
+
+    private synchronized void releaseSnapshot() {
+      if (activeSnapshots == 0) {
+        throw new IllegalStateException("SessionOptions snapshot is already released.");
+      }
+      activeSnapshots--;
+    }
+
+    synchronized EpContextDataReadCallbackRegistration getEpContextDataReadCallbackRegistration() {
+      return epContextDataReadCallbackRegistration;
     }
 
     /**
@@ -917,10 +1191,10 @@ public class OrtSession implements AutoCloseable {
      *
      * <p>&emsp;OrtStatus* (*fn)(OrtSessionOptions* options, const OrtApiBase* api);
      *
-     * <p>See https://onnxruntime.ai/docs/reference/operators/add-custom-op.html for more
-     * information on custom ops. See
-     * https://github.com/microsoft/onnxruntime/blob/342a5bf2b756d1a1fc6fdc582cfeac15182632fe/onnxruntime/test/testdata/custom_op_library/custom_op_library.cc#L115
-     * for an example of a custom op library registration function.
+     * <p>See <a href="https://onnxruntime.ai/docs/reference/operators/add-custom-op.html">Add
+     * Custom Op</a> for more information on custom ops. See an example of a custom op library
+     * registration function <a
+     * href="https://github.com/microsoft/onnxruntime/blob/342a5bf2b756d1a1fc6fdc582cfeac15182632fe/onnxruntime/test/testdata/custom_op_library/custom_op_library.cc#L115">here</a>.
      *
      * @param registrationFuncName The name of the registration function to call.
      * @throws OrtException If there was an error finding or calling the registration function.
@@ -1232,25 +1506,19 @@ public class OrtSession implements AutoCloseable {
     }
 
     /**
-     * Adds the ARM Compute Library as an execution backend.
+     * Retained for compatibility with the removed ARM Compute Library execution provider.
      *
-     * @param enableFastMath Enable fast math mode in ACL.
-     * @throws OrtException If there was an error in native code.
+     * @param enableFastMath Ignored.
+     * @throws OrtException Always, with ORT_INVALID_ARGUMENT, because the ACL execution provider
+     *     has been removed.
+     * @deprecated The ACL execution provider has been removed. This method always throws.
      */
+    @Deprecated
     public void addACL(boolean enableFastMath) throws OrtException {
       checkClosed();
-      addACL(OnnxRuntime.ortApiHandle, nativeHandle, enableFastMath);
-    }
-
-    /**
-     * Adds the ARM Neural Net library as an execution backend.
-     *
-     * @param useArena If true use the arena memory allocator.
-     * @throws OrtException If there was an error in native code.
-     */
-    public void addArmNN(boolean useArena) throws OrtException {
-      checkClosed();
-      addArmNN(OnnxRuntime.ortApiHandle, nativeHandle, useArena ? 1 : 0);
+      throw new OrtException(
+          OrtException.OrtErrorCode.ORT_INVALID_ARGUMENT,
+          "The ACL execution provider has been removed.");
     }
 
     /**
@@ -1274,8 +1542,45 @@ public class OrtSession implements AutoCloseable {
     }
 
     /**
+     * Adds the specified execution provider and device tuples as an execution backend.
+     *
+     * <p>Execution provider priority is in the order added, i.e., the first provider added to a
+     * session options will be used first for op node assignment.
+     *
+     * @param devices The EP and device tuples. Each element must use the same EP, though they can
+     *     use different devices.
+     * @param providerOptions Configuration options for the execution provider. Refer to the
+     *     specific execution provider's documentation.
+     * @throws OrtException If there was an error in native code.
+     */
+    public void addExecutionProvider(List<OrtEpDevice> devices, Map<String, String> providerOptions)
+        throws OrtException {
+      checkClosed();
+      if (devices.isEmpty()) {
+        throw new IllegalArgumentException("Must supply at least one OrtEpDevice");
+      }
+      long[] deviceHandles = new long[devices.size()];
+      for (int i = 0; i < devices.size(); i++) {
+        deviceHandles[i] = devices.get(i).getNativeHandle();
+      }
+      String[][] optsArray = OrtUtil.unpackMap(providerOptions);
+      // This is valid as the environment must have been created to create the OrtEpDevice list.
+      long envHandle = OrtEnvironment.getEnvironment().getNativeHandle();
+      addExecutionProvider(
+          OnnxRuntime.ortApiHandle,
+          envHandle,
+          nativeHandle,
+          deviceHandles,
+          optsArray[0],
+          optsArray[1]);
+    }
+
+    /**
      * Adds the named execution provider (backend) as an execution backend. This generic function
      * only allows a subset of execution providers.
+     *
+     * <p>Execution provider priority is in the order added, i.e., the first provider added to a
+     * session options will be used first for op node assignment.
      *
      * @param providerName The name of the execution provider.
      * @param providerOptions Configuration options for the execution provider. Refer to the
@@ -1285,20 +1590,9 @@ public class OrtSession implements AutoCloseable {
     private void addExecutionProvider(String providerName, Map<String, String> providerOptions)
         throws OrtException {
       checkClosed();
-      String[] providerOptionKey = new String[providerOptions.size()];
-      String[] providerOptionVal = new String[providerOptions.size()];
-      int i = 0;
-      for (Map.Entry<String, String> entry : providerOptions.entrySet()) {
-        providerOptionKey[i] = entry.getKey();
-        providerOptionVal[i] = entry.getValue();
-        i++;
-      }
+      String[][] optsArray = OrtUtil.unpackMap(providerOptions);
       addExecutionProvider(
-          OnnxRuntime.ortApiHandle,
-          nativeHandle,
-          providerName,
-          providerOptionKey,
-          providerOptionVal);
+          OnnxRuntime.ortApiHandle, nativeHandle, providerName, optsArray[0], optsArray[1]);
     }
 
     /**
@@ -1370,6 +1664,8 @@ public class OrtSession implements AutoCloseable {
 
     private native long createOptions(long apiHandle);
 
+    private native long cloneOptions(long apiHandle, long handle) throws OrtException;
+
     private native void setLoggerId(long apiHandle, long nativeHandle, String loggerId)
         throws OrtException;
 
@@ -1399,6 +1695,18 @@ public class OrtSession implements AutoCloseable {
     private native void closeCustomLibraries(long[] nativeHandle);
 
     private native void closeOptions(long apiHandle, long nativeHandle);
+
+    private static native EpContextDataReadCallbackRegistration setEpContextDataReadCallback(
+        long apiHandle, long nativeHandle, EpContextDataReadCallback callback, long maxDataSize)
+        throws OrtException;
+
+    static native boolean isEpContextDataReadMemoryInfoHostAccessibleForTest(
+        long apiHandle, int deviceType, int deviceMemoryType);
+
+    private static native void clearEpContextDataReadCallback(long apiHandle, long nativeHandle)
+        throws OrtException;
+
+    private static native void releaseEpContextDataCallback(long callbackHandle);
 
     private native void setDeterministicCompute(
         long apiHandle, long nativeHandle, boolean isDeterministic) throws OrtException;
@@ -1468,12 +1776,6 @@ public class OrtSession implements AutoCloseable {
     private native void addDirectML(long apiHandle, long nativeHandle, int deviceId)
         throws OrtException;
 
-    private native void addACL(long apiHandle, long nativeHandle, boolean enableFastMath)
-        throws OrtException;
-
-    private native void addArmNN(long apiHandle, long nativeHandle, int useArena)
-        throws OrtException;
-
     private native void addCoreML(long apiHandle, long nativeHandle, int coreMLFlags)
         throws OrtException;
 
@@ -1481,6 +1783,15 @@ public class OrtSession implements AutoCloseable {
         long apiHandle,
         long nativeHandle,
         String epName,
+        String[] providerOptionKey,
+        String[] providerOptionVal)
+        throws OrtException;
+
+    private native void addExecutionProvider(
+        long apiHandle,
+        long envHandle,
+        long nativeHandle,
+        long[] deviceHandles,
         String[] providerOptionKey,
         String[] providerOptionVal)
         throws OrtException;

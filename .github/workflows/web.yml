@@ -5,10 +5,12 @@ on:
     branches:
       - main
       - rel-*
+      - plugin-ep-webgpu/rel-*
   pull_request:
     branches:
       - main
       - rel-*
+      - plugin-ep-webgpu/rel-*
   workflow_dispatch:
 
 concurrency:
@@ -18,11 +20,12 @@ concurrency:
 jobs:
   precheck:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     outputs:
       commit_sha: ${{ steps.extract_commit.outputs.commit_sha }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
 
@@ -38,26 +41,32 @@ jobs:
     needs: precheck
     uses: ./.github/workflows/linux-wasm-ci-build-and-test-workflow.yml
     with:
+      job_name: wasm_Debug
       build_config: Debug
       extra_build_args: "--enable_wasm_profiling"
       build_jsep: true
       build_webgpu: true
+      build_webgpu_full: true
 
   wasm_Release:
     needs: precheck
     uses: ./.github/workflows/linux-wasm-ci-build-and-test-workflow.yml
     with:
+      job_name: wasm_Release
       build_config: Release
-      extra_build_args: "--target onnxruntime_webassembly --skip_tests --enable_wasm_api_exception_catching --disable_rtti"
+      extra_build_args: "--target onnxruntime_webassembly --skip_tests --disable_rtti"
       build_jsep: true
       build_webgpu: true
+      build_webgpu_full: true
+      build_webgpu_static_plugin: true
 
   wasm_Release_static_library:
     needs: precheck
     uses: ./.github/workflows/linux-wasm-ci-build-and-test-workflow.yml
     with:
+      job_name: wasm_Release_static_library
       build_config: Release
-      extra_build_args: "--skip_tests --enable_wasm_api_exception_catching --disable_rtti --build_wasm_static_lib"
+      extra_build_args: "--skip_tests --disable_rtti --build_wasm_static_lib"
       use_vcpkg: false
       enable_wasm_threads: false
       skip_publish: true
@@ -68,6 +77,7 @@ jobs:
       - wasm_Debug
     uses: ./.github/workflows/windows-web-ci-workflow.yml
     with:
+      job_name: web_Debug
       commit_override: ${{ needs.precheck.outputs.commit_sha }}
       build_config: Debug
 
@@ -77,5 +87,6 @@ jobs:
       - wasm_Release
     uses: ./.github/workflows/windows-web-ci-workflow.yml
     with:
+      job_name: web_Release
       commit_override: ${{ needs.precheck.outputs.commit_sha }}
       build_config: Release

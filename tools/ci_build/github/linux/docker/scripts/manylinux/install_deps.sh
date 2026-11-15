@@ -12,23 +12,18 @@ else
 fi
 
 # Install dotnet
-LOCAL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
 PARENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." &> /dev/null && pwd)"
 # ShellCheck is unable to follow dynamic paths, such as source "$somedir/file".
 # shellcheck disable=SC1091
 source "$PARENT_DIR/install_dotnet.sh"
 
 if [ ! -d "/opt/conda/bin" ]; then
-    PYTHON_EXES=("/opt/python/cp310-cp310/bin/python3.10" "/opt/python/cp311-cp311/bin/python3.11" "/opt/python/cp312-cp312/bin/python3.12")
+    PYTHON_EXES=("/opt/python/cp311-cp311/bin/python3.11" "/opt/python/cp312-cp312/bin/python3.12" "/opt/python/cp313-cp313/bin/python3.13"  "/opt/python/cp314-cp314/bin/python3.14")
 else
     PYTHON_EXES=("/opt/conda/bin/python")
 fi
 
 mkdir -p /tmp/src
-
-cd /tmp/src
-# shellcheck disable=SC1091
-source "$LOCAL_DIR/install_shared_deps.sh"
 
 cd /tmp/src
 

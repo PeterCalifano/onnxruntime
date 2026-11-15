@@ -3,7 +3,11 @@
 
 #pragma once
 
+#include <cmath>
+#include <limits>
 #include <mutex>
+#include <set>
+#include <type_traits>
 #include "core/platform/threadpool.h"
 #include "tree_ensemble_helper.h"
 #include "tree_ensemble_attribute.h"
@@ -12,6 +16,41 @@
 namespace onnxruntime {
 namespace ml {
 namespace detail {
+
+// This class checks if a value is in a set of categories. It is used to handle categorical features.
+// It internally uses an unordered_set for O(1) average time complexity lookups.
+// TCat represents the type of values stored in the set (typically int32_t)
+// TInput represents the type of input values to test (can be converted to TCat)
+// This implementation could be optimized for different kinds of integer sets,
+// e.g., using a bitmap representation for small sets of consecutive integers.
+template <typename TCat, typename TInput>
+class TreeCategorySet {
+ public:
+  TreeCategorySet(const std::vector<TCat>& values) : set_(values.begin(), values.end()) {}
+  inline bool isIn(const TInput& val) const {
+    return set_.find(static_cast<TCat>(val)) != set_.end();
+  }
+
+ private:
+  std::unordered_set<TCat> set_;
+};
+
+template <typename ThresholdType>
+size_t ValidateCategorySetId(const ThresholdType& set_id, size_t category_set_count) {
+  static_assert(std::is_floating_point_v<ThresholdType>);
+  ORT_ENFORCE(std::isfinite(set_id) && set_id >= 0 && std::floor(set_id) == set_id,
+              "Tree category set id ", set_id, " must be a finite, non-negative integer.");
+
+  constexpr int size_t_digits = std::numeric_limits<size_t>::digits;
+  const ThresholdType size_t_limit = std::ldexp(ThresholdType{1}, size_t_digits);
+  ORT_ENFORCE(set_id < size_t_limit,
+              "Tree category set id ", set_id, " cannot be represented as size_t.");
+
+  const size_t category_set_id = static_cast<size_t>(set_id);
+  ORT_ENFORCE(category_set_id < category_set_count,
+              "Tree category set id ", category_set_id, " must be in [0, ", category_set_count, ").");
+  return category_set_id;
+}
 
 /**
  * These attributes are the kernel attributes. They are different from the onnx operator attributes
@@ -24,6 +63,21 @@ class TreeEnsembleCommonAttributes {
   virtual Status Init(const OpKernelInfo&) = 0;
   virtual Status compute(OpKernelContext*, const Tensor*, Tensor*, Tensor*) const = 0;
   virtual ~TreeEnsembleCommonAttributes() {}
+
+  // Default constructor with reasonable defaults for all members
+  TreeEnsembleCommonAttributes()
+      : n_targets_or_classes_(1),
+        post_transform_(POST_EVAL_TRANSFORM::NONE),
+        aggregate_function_(AGGREGATE_FUNCTION::SUM),
+        n_nodes_(0),
+        max_tree_depth_(1),
+        max_feature_id_(0),
+        n_trees_(0),
+        same_mode_(true),
+        has_missing_tracks_(false),
+        parallel_tree_(80),
+        parallel_tree_N_(128),
+        parallel_N_(50) {}
 
  protected:
   int64_t n_targets_or_classes_;
@@ -53,6 +107,7 @@ class TreeEnsembleCommon : public TreeEnsembleCommonAttributes {
   // `ThresholdType` is used as well for output type (double as well for lightgbm) and not `OutputType`.
   std::vector<SparseValue<ThresholdType>> weights_;
   std::vector<TreeNodeElement<ThresholdType>*> roots_;
+  std::vector<TreeCategorySet<int32_t, InputType>> category_sets_;
 
  public:
   TreeEnsembleCommon() {}
@@ -67,17 +122,21 @@ class TreeEnsembleCommon : public TreeEnsembleCommonAttributes {
 
  protected:
   TreeNodeElement<ThresholdType>* ProcessTreeNodeLeave(TreeNodeElement<ThresholdType>* root,
-                                                       const InputType* x_data) const;
+                                                       const InputType* x_data, const InputType* x_data_end) const;
 
   template <typename AGG>
   void ComputeAgg(concurrency::ThreadPool* ttp, const Tensor* X, Tensor* Y, Tensor* label, const AGG& agg) const;
 
+  inline const TreeCategorySet<int32_t, InputType>& GetCategorySet(const ThresholdType& set_id) const {
+    return category_sets_[static_cast<size_t>(set_id)];
+  }
+
  private:
-  bool CheckIfSubtreesAreEqual(const size_t left_id, const size_t right_id, const int64_t tree_id, const InlinedVector<NODE_MODE_ONNX>& cmodes,
+  bool CheckIfSubtreesAreEqual(const size_t left_id, const size_t right_id, const InlinedVector<NODE_MODE_ONNX>& cmodes,
                                const InlinedVector<size_t>& truenode_ids, const InlinedVector<size_t>& falsenode_ids, gsl::span<const int64_t> nodes_featureids,
                                gsl::span<const ThresholdType> nodes_values_as_tensor, gsl::span<const float> node_values,
                                gsl::span<const float> target_class_weights, gsl::span<const ThresholdType> target_class_weights_as_tensor,
-                               const InlinedVector<TreeNodeElementId>& node_tree_ids, InlinedVector<std::pair<TreeNodeElementId, uint32_t>> indices);
+                               const InlinedVector<TreeNodeElementId>& node_tree_ids, const InlinedVector<std::pair<TreeNodeElementId, uint32_t>>& indices);
   size_t AddNodes(const size_t i, const InlinedVector<NODE_MODE_ONNX>& cmodes, const InlinedVector<size_t>& truenode_ids,
                   const InlinedVector<size_t>& falsenode_ids, gsl::span<const int64_t> nodes_featureids,
                   gsl::span<const ThresholdType> nodes_values_as_tensor, gsl::span<const float> node_values,
@@ -133,6 +192,19 @@ Status TreeEnsembleCommon<InputType, ThresholdType, OutputType>::Init(
 
   aggregate_function_ = MakeAggregateFunction(attributes.aggregate_function);
   post_transform_ = MakeTransform(attributes.post_transform);
+  n_targets_or_classes_ = attributes.n_targets_or_classes;
+  ORT_ENFORCE(n_targets_or_classes_ > 0,
+              "target/class count must be positive, got ", n_targets_or_classes_);
+  if (!attributes.target_class_ids.empty()) {
+    const auto [min_target_id, max_target_id] =
+        std::minmax_element(attributes.target_class_ids.begin(), attributes.target_class_ids.end());
+    ORT_ENFORCE(*min_target_id >= 0,
+                "target/class ids cannot have negative values (", *min_target_id, ").");
+    ORT_ENFORCE(*max_target_id < n_targets_or_classes_,
+                "At least one value (", *max_target_id,
+                ") in target/class ids is greater or equal to the target/class count (",
+                n_targets_or_classes_, ").");
+  }
   if (!attributes.base_values_as_tensor.empty()) {
     ORT_ENFORCE(attributes.base_values.empty());
     base_values_ = attributes.base_values_as_tensor;
@@ -142,7 +214,6 @@ Status TreeEnsembleCommon<InputType, ThresholdType, OutputType>::Init(
       base_values_.push_back(static_cast<ThresholdType>(attributes.base_values[i]));
     }
   }
-  n_targets_or_classes_ = attributes.n_targets_or_classes;
   max_tree_depth_ = 1000;
 
   // Additional members
@@ -155,6 +226,12 @@ Status TreeEnsembleCommon<InputType, ThresholdType, OutputType>::Init(
   int fpos = -1;
   for (i = 0, limit = attributes.nodes_modes.size(); i < limit; ++i) {
     cmodes.push_back(attributes.nodes_modes[i]);
+    if (cmodes[i] == NODE_MODE_ONNX::BRANCH_MEMBER_BIGSET) {
+      const ThresholdType set_id = attributes.nodes_values_as_tensor.empty()
+                                       ? static_cast<ThresholdType>(attributes.nodes_values[i])
+                                       : attributes.nodes_values_as_tensor[i];
+      ValidateCategorySetId(set_id, attributes.bigsets.size());
+    }
     if (cmodes[i] == NODE_MODE_ONNX::LEAF) continue;
     // The struture may be compressed if it contains only BRANCH_EQ
     // and if ai.onnx.ml == 3, it changes the branch mode into BRANCH_MEMBER.
@@ -258,7 +335,22 @@ Status TreeEnsembleCommon<InputType, ThresholdType, OutputType>::Init(
   TreeNodeElementId ind;
   SparseValue<ThresholdType> w;
   size_t indi;
-  for (indi = 0, limit = attributes.target_class_nodeids.size(); indi < limit; ++indi) {
+  limit = attributes.target_class_nodeids.size();
+  ORT_ENFORCE(attributes.target_class_ids.size() == limit,
+              "target_class_ids size (", attributes.target_class_ids.size(),
+              ") must match target_class_nodeids size (", limit, ")");
+  ORT_ENFORCE(attributes.target_class_treeids.size() == limit,
+              "target_class_treeids size (", attributes.target_class_treeids.size(),
+              ") must match target_class_nodeids size (", limit, ")");
+  ORT_ENFORCE(attributes.target_class_weights_as_tensor.empty() ||
+                  attributes.target_class_weights_as_tensor.size() == limit,
+              "target_class_weights_as_tensor size (", attributes.target_class_weights_as_tensor.size(),
+              ") must match target_class_nodeids size (", limit, ")");
+  ORT_ENFORCE(!attributes.target_class_weights_as_tensor.empty() ||
+                  attributes.target_class_weights.size() == limit,
+              "target_class_weights size (", attributes.target_class_weights.size(),
+              ") must match target_class_nodeids size (", limit, ")");
+  for (indi = 0; indi < limit; ++indi) {
     ind = indices[indi].first;
     i = indices[indi].second;
     auto found = node_tree_ids_map.find(ind);
@@ -277,6 +369,7 @@ Status TreeEnsembleCommon<InputType, ThresholdType, OutputType>::Init(
     w.value = attributes.target_class_weights_as_tensor.empty()
                   ? static_cast<ThresholdType>(attributes.target_class_weights[i])
                   : attributes.target_class_weights_as_tensor[i];
+    // TreeEnsembleCommon::Init already made sure that w.i >= 0 && w.i < n_targets_or_classes_.
     if (leaf.truenode_or_weight.weight_data.n_weights == 0) {
       leaf.truenode_or_weight.weight_data.weight = static_cast<int32_t>(weights_.size());
       leaf.value_or_unique_weight = w.value;
@@ -308,6 +401,28 @@ Status TreeEnsembleCommon<InputType, ThresholdType, OutputType>::Init(
     }
   }
 
+  // Handling bigsets
+  if (!attributes.bigsets.empty()) {
+    category_sets_.reserve(attributes.bigsets.size());
+    for (auto bigset : attributes.bigsets) {
+      // We check every value in the bigset is a valid value (an integer).
+      std::vector<ThresholdType> wrong_values;
+      std::vector<int32_t> bigset_int32;
+      bigset_int32.reserve(bigset.size());
+      for (auto value : bigset) {
+        if (static_cast<ThresholdType>(static_cast<int32_t>(value)) != value) {
+          wrong_values.push_back(value);
+        }
+        bigset_int32.push_back(static_cast<int32_t>(value));
+      }
+      ORT_ENFORCE(
+          wrong_values.empty(),
+          "MemberShip values is only implemented for integers, ", wrong_values.size(), "values cannot be cast into int32_t.");
+      TreeCategorySet<int32_t, InputType> catset(bigset_int32);
+      category_sets_.emplace_back(std::move(catset));
+    }
+  }
+
 #if defined(_TREE_DEBUG)
   std::cout << "TreeEnsemble:same_mode_=" << (same_mode_ ? 1 : 0) << "\n";
   for (auto& node : nodes_) {
@@ -319,33 +434,57 @@ Status TreeEnsembleCommon<InputType, ThresholdType, OutputType>::Init(
 
 template <typename InputType, typename ThresholdType, typename OutputType>
 bool TreeEnsembleCommon<InputType, ThresholdType, OutputType>::CheckIfSubtreesAreEqual(
-    const size_t left_id, const size_t right_id, const int64_t tree_id, const InlinedVector<NODE_MODE_ONNX>& cmodes,
+    const size_t left_id, const size_t right_id, const InlinedVector<NODE_MODE_ONNX>& cmodes,
     const InlinedVector<size_t>& truenode_ids, const InlinedVector<size_t>& falsenode_ids, gsl::span<const int64_t> nodes_featureids,
     gsl::span<const ThresholdType> nodes_values_as_tensor, gsl::span<const float> node_values,
     gsl::span<const float> target_class_weights, gsl::span<const ThresholdType> target_class_weights_as_tensor,
-    const InlinedVector<TreeNodeElementId>& node_tree_ids, InlinedVector<std::pair<TreeNodeElementId, uint32_t>> indices) {
-  // Leaves have values set at 0
-  if (cmodes[left_id] != cmodes[right_id] || nodes_featureids[left_id] != nodes_featureids[right_id] ||
-      (!nodes_values_as_tensor.empty() && nodes_values_as_tensor[left_id] != nodes_values_as_tensor[right_id]) ||
-      (nodes_values_as_tensor.empty() && node_values[left_id] != node_values[right_id])) {
-    return false;
-  }
+    const InlinedVector<TreeNodeElementId>& node_tree_ids, const InlinedVector<std::pair<TreeNodeElementId, uint32_t>>& indices) {
+  std::vector<std::pair<size_t, size_t>> pending{{left_id, right_id}};
+  std::set<std::pair<size_t, size_t>> visited;
 
-  if (cmodes[left_id] == NODE_MODE_ONNX::LEAF) {
-    const auto left_target_node = std::lower_bound(indices.begin(), indices.end(), std::make_pair(node_tree_ids[left_id], uint32_t(0)))->second;
-    const auto right_target_node = std::lower_bound(indices.begin(), indices.end(), std::make_pair(node_tree_ids[right_id], uint32_t(0)))->second;
+  while (!pending.empty()) {
+    const auto [current_left_id, current_right_id] = pending.back();
+    pending.pop_back();
 
-    if (target_class_weights_as_tensor.empty()) {
-      return target_class_weights[left_target_node] == target_class_weights[right_target_node];
-    } else {
-      return target_class_weights_as_tensor[left_target_node] == target_class_weights_as_tensor[right_target_node];
+    if (current_left_id == current_right_id ||
+        !visited.emplace(current_left_id, current_right_id).second) {
+      continue;
     }
+
+    // Leaves have values set at 0
+    if (cmodes[current_left_id] != cmodes[current_right_id] ||
+        nodes_featureids[current_left_id] != nodes_featureids[current_right_id] ||
+        (!nodes_values_as_tensor.empty() &&
+         nodes_values_as_tensor[current_left_id] != nodes_values_as_tensor[current_right_id]) ||
+        (nodes_values_as_tensor.empty() && node_values[current_left_id] != node_values[current_right_id])) {
+      return false;
+    }
+
+    if (cmodes[current_left_id] == NODE_MODE_ONNX::LEAF) {
+      const auto left_target_node =
+          std::lower_bound(indices.begin(), indices.end(),
+                           std::make_pair(node_tree_ids[current_left_id], uint32_t(0)))
+              ->second;
+      const auto right_target_node =
+          std::lower_bound(indices.begin(), indices.end(),
+                           std::make_pair(node_tree_ids[current_right_id], uint32_t(0)))
+              ->second;
+
+      const bool weights_equal = target_class_weights_as_tensor.empty()
+                                     ? target_class_weights[left_target_node] == target_class_weights[right_target_node]
+                                     : target_class_weights_as_tensor[left_target_node] ==
+                                           target_class_weights_as_tensor[right_target_node];
+      if (!weights_equal) {
+        return false;
+      }
+      continue;
+    }
+
+    pending.emplace_back(falsenode_ids[current_left_id], falsenode_ids[current_right_id]);
+    pending.emplace_back(truenode_ids[current_left_id], truenode_ids[current_right_id]);
   }
 
-  return CheckIfSubtreesAreEqual(falsenode_ids[left_id], falsenode_ids[right_id], tree_id, cmodes, truenode_ids, falsenode_ids, nodes_featureids,
-                                 nodes_values_as_tensor, node_values, target_class_weights, target_class_weights_as_tensor, node_tree_ids, indices) &&
-         CheckIfSubtreesAreEqual(truenode_ids[left_id], truenode_ids[right_id], tree_id, cmodes, truenode_ids, falsenode_ids, nodes_featureids,
-                                 nodes_values_as_tensor, node_values, target_class_weights, target_class_weights_as_tensor, node_tree_ids, indices);
+  return true;
 }
 
 inline void UpdateThreshold(double val, double& mask) {
@@ -386,7 +525,12 @@ size_t TreeEnsembleCommon<InputType, ThresholdType, OutputType>::AddNodes(
 
   TreeNodeElement<ThresholdType> node;
   node.flags = Convert_NODE_MODE_ONNX_to_ORT(cmodes[i]);
-  node.feature_id = static_cast<int>(nodes_featureids[i]);
+  if (node.flags != NODE_MODE_ORT::LEAF) {
+    ORT_ENFORCE(nodes_featureids[i] >= 0 && nodes_featureids[i] <= std::numeric_limits<int>::max(),
+                "nodes_featureids[", i, "]=", nodes_featureids[i],
+                " must be in [0, ", std::numeric_limits<int>::max(), "] for non-leaf nodes.");
+  }
+  node.feature_id = static_cast<int>(node.flags == NODE_MODE_ORT::LEAF ? -1 : nodes_featureids[i]);
   if (node.feature_id > max_feature_id_) {
     max_feature_id_ = node.feature_id;
   }
@@ -415,11 +559,14 @@ size_t TreeEnsembleCommon<InputType, ThresholdType, OutputType>::AddNodes(
     // Beware that if a category is bigger than the threshold type, the node stays as `EQ` and no combination is done
     if (nodes_[node_pos].flags == NODE_MODE_ORT::BRANCH_MEMBER) {
       ThresholdType falsenode_threshold = nodes_values_as_tensor.empty() ? static_cast<ThresholdType>(node_values[falsenode_id]) : nodes_values_as_tensor[falsenode_id];
+      std::unordered_set<size_t> categorical_nodes;
 
       while (cmodes[falsenode_id] == NODE_MODE_ONNX::BRANCH_EQ && nodes_[node_pos].feature_id == nodes_featureids[falsenode_id] &&
              CANMASK(falsenode_threshold, ThresholdType) &&
-             CheckIfSubtreesAreEqual(truenode_ids[i], truenode_ids[falsenode_id], tree_id, cmodes, truenode_ids, falsenode_ids,
+             CheckIfSubtreesAreEqual(truenode_ids[i], truenode_ids[falsenode_id], cmodes, truenode_ids, falsenode_ids,
                                      nodes_featureids, nodes_values_as_tensor, node_values, target_class_weights, target_class_weights_as_tensor, node_tree_ids, indices)) {
+        ORT_ENFORCE(categorical_nodes.insert(falsenode_id).second,
+                    "Cycle detected while folding categorical nodes in tree ", tree_id, ".");
         UpdateThreshold(falsenode_threshold, nodes_[node_pos].value_or_unique_weight);
         falsenode_id = falsenode_ids[falsenode_id];
         falsenode_threshold = nodes_values_as_tensor.empty() ? static_cast<ThresholdType>(node_values[falsenode_id]) : nodes_values_as_tensor[falsenode_id];
@@ -504,6 +651,7 @@ void TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ComputeAgg(concur
   OutputType* z_data = Z->MutableData<OutputType>();
 
   const InputType* x_data = X->Data<InputType>();
+  const InputType* x_data_end = x_data + N * C;
   int64_t* label_data = label == nullptr ? nullptr : label->MutableData<int64_t>();
   auto max_num_threads = concurrency::ThreadPool::DegreeOfParallelism(ttp);
 
@@ -512,15 +660,15 @@ void TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ComputeAgg(concur
       ScoreValue<ThresholdType> score = {0, 0};
       if (n_trees_ <= parallel_tree_ || max_num_threads == 1) { /* section A: 1 output, 1 row and not enough trees to parallelize */
         for (int64_t j = 0; j < n_trees_; ++j) {
-          agg.ProcessTreeNodePrediction1(score, *ProcessTreeNodeLeave(roots_[onnxruntime::narrow<size_t>(j)], x_data));
+          agg.ProcessTreeNodePrediction1(score, *ProcessTreeNodeLeave(roots_[onnxruntime::narrow<size_t>(j)], x_data, x_data_end));
         }
       } else { /* section B: 1 output, 1 row and enough trees to parallelize */
         std::vector<ScoreValue<ThresholdType>> scores(onnxruntime::narrow<size_t>(n_trees_), {0, 0});
         concurrency::ThreadPool::TryBatchParallelFor(
             ttp,
             SafeInt<int32_t>(n_trees_),
-            [this, &scores, &agg, x_data](ptrdiff_t j) {
-              agg.ProcessTreeNodePrediction1(scores[j], *ProcessTreeNodeLeave(roots_[j], x_data));
+            [this, &scores, &agg, x_data, x_data_end](ptrdiff_t j) {
+              agg.ProcessTreeNodePrediction1(scores[j], *ProcessTreeNodeLeave(roots_[j], x_data, x_data_end));
             },
             max_num_threads);
 
@@ -551,7 +699,7 @@ void TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ComputeAgg(concur
         }
         for (j = 0; j < static_cast<size_t>(n_trees_); ++j) {
           for (i = batch; i < batch_end; ++i) {
-            agg.ProcessTreeNodePrediction1(scores[SafeInt<ptrdiff_t>(i - batch)], *ProcessTreeNodeLeave(roots_[j], x_data + i * stride));
+            agg.ProcessTreeNodePrediction1(scores[SafeInt<ptrdiff_t>(i - batch)], *ProcessTreeNodeLeave(roots_[j], x_data + i * stride, x_data + (i + 1) * stride));
           }
         }
         for (i = batch; i < batch_end; ++i) {
@@ -576,7 +724,7 @@ void TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ComputeAgg(concur
               for (auto j = work.start; j < work.end; ++j) {
                 for (int64_t i = begin_n; i < end_n; ++i) {
                   agg.ProcessTreeNodePrediction1(scores[batch_num * SafeInt<ptrdiff_t>(N) + i],
-                                                 *ProcessTreeNodeLeave(roots_[j], x_data + i * stride));
+                                                 *ProcessTreeNodeLeave(roots_[j], x_data + i * stride, x_data + (i + 1) * stride));
                 }
               }
             });
@@ -602,7 +750,7 @@ void TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ComputeAgg(concur
           [this, &agg, x_data, z_data, stride, label_data](ptrdiff_t i) {
             ScoreValue<ThresholdType> score = {0, 0};
             for (size_t j = 0; j < static_cast<size_t>(n_trees_); ++j) {
-              agg.ProcessTreeNodePrediction1(score, *ProcessTreeNodeLeave(roots_[j], x_data + i * stride));
+              agg.ProcessTreeNodePrediction1(score, *ProcessTreeNodeLeave(roots_[j], x_data + i * stride, x_data + (i + 1) * stride));
             }
 
             agg.FinalizeScores1(z_data + i, score,
@@ -615,7 +763,7 @@ void TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ComputeAgg(concur
       if (n_trees_ <= parallel_tree_ || max_num_threads == 1) { /* section A2 */
         InlinedVector<ScoreValue<ThresholdType>> scores(onnxruntime::narrow<size_t>(n_targets_or_classes_), {0, 0});
         for (int64_t j = 0; j < n_trees_; ++j) {
-          agg.ProcessTreeNodePrediction(scores, *ProcessTreeNodeLeave(roots_[onnxruntime::narrow<size_t>(j)], x_data), weights_);
+          agg.ProcessTreeNodePrediction(scores, *ProcessTreeNodeLeave(roots_[onnxruntime::narrow<size_t>(j)], x_data, x_data_end), weights_);
         }
         agg.FinalizeScores(scores, z_data, -1, label_data);
       } else { /* section B2: 2+ outputs, 1 row, enough trees to parallelize */
@@ -624,11 +772,11 @@ void TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ComputeAgg(concur
         concurrency::ThreadPool::TrySimpleParallelFor(
             ttp,
             num_threads,
-            [this, &agg, &scores, num_threads, x_data](ptrdiff_t batch_num) {
+            [this, &agg, &scores, num_threads, x_data, x_data_end](ptrdiff_t batch_num) {
               scores[batch_num].resize(onnxruntime::narrow<size_t>(n_targets_or_classes_), {0, 0});
               auto work = concurrency::ThreadPool::PartitionWork(batch_num, num_threads, onnxruntime::narrow<size_t>(n_trees_));
               for (auto j = work.start; j < work.end; ++j) {
-                agg.ProcessTreeNodePrediction(scores[batch_num], *ProcessTreeNodeLeave(roots_[j], x_data), weights_);
+                agg.ProcessTreeNodePrediction(scores[batch_num], *ProcessTreeNodeLeave(roots_[j], x_data, x_data_end), weights_);
               }
             });
         for (size_t i = 1, limit = scores.size(); i < limit; ++i) {
@@ -651,7 +799,7 @@ void TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ComputeAgg(concur
         }
         for (j = 0, limit = roots_.size(); j < limit; ++j) {
           for (i = batch; i < batch_end; ++i) {
-            agg.ProcessTreeNodePrediction(scores[SafeInt<ptrdiff_t>(i - batch)], *ProcessTreeNodeLeave(roots_[j], x_data + i * stride), weights_);
+            agg.ProcessTreeNodePrediction(scores[SafeInt<ptrdiff_t>(i - batch)], *ProcessTreeNodeLeave(roots_[j], x_data + i * stride, x_data + (i + 1) * stride), weights_);
           }
         }
         for (i = batch; i < batch_end; ++i) {
@@ -677,7 +825,7 @@ void TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ComputeAgg(concur
               for (auto j = work.start; j < work.end; ++j) {
                 for (int64_t i = begin_n; i < end_n; ++i) {
                   agg.ProcessTreeNodePrediction(scores[batch_num * SafeInt<ptrdiff_t>(N) + i],
-                                                *ProcessTreeNodeLeave(roots_[j], x_data + i * stride), weights_);
+                                                *ProcessTreeNodeLeave(roots_[j], x_data + i * stride, x_data + (i + 1) * stride), weights_);
                 }
               }
             });
@@ -709,7 +857,7 @@ void TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ComputeAgg(concur
             for (auto i = work.start; i < work.end; ++i) {
               std::fill(scores.begin(), scores.end(), ScoreValue<ThresholdType>({0, 0}));
               for (j = 0, limit = roots_.size(); j < limit; ++j) {
-                agg.ProcessTreeNodePrediction(scores, *ProcessTreeNodeLeave(roots_[j], x_data + i * stride), weights_);
+                agg.ProcessTreeNodePrediction(scores, *ProcessTreeNodeLeave(roots_[j], x_data + i * stride, x_data + (i + 1) * stride), weights_);
               }
 
               agg.FinalizeScores(scores,
@@ -721,9 +869,21 @@ void TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ComputeAgg(concur
   }
 }  // namespace detail
 
+// TREE_FIND_VALUE_CHECK: in debug builds, validates feature_id is in bounds before dereferencing;
+// in release builds, this is a no-op (the init-time max_feature_id_ >= C check is the release guard).
+#ifndef NDEBUG
+#define TREE_FIND_VALUE_CHECK()                                                \
+  ORT_ENFORCE(root->feature_id >= 0 && x_data + root->feature_id < x_data_end, \
+              "root->feature_id=", root->feature_id, ">", x_data_end - x_data, \
+              " outside of boundaries")
+#else
+#define TREE_FIND_VALUE_CHECK() ((void)0)
+#endif
+
 #define TREE_FIND_VALUE(CMP)                                                                           \
   if (has_missing_tracks_) {                                                                           \
     while (root->is_not_leaf()) {                                                                      \
+      TREE_FIND_VALUE_CHECK();                                                                         \
       val = x_data[root->feature_id];                                                                  \
       root = (val CMP root->value_or_unique_weight || (root->is_missing_track_true() && _isnan_(val))) \
                  ? root->truenode_or_weight.ptr                                                        \
@@ -731,6 +891,7 @@ void TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ComputeAgg(concur
     }                                                                                                  \
   } else {                                                                                             \
     while (root->is_not_leaf()) {                                                                      \
+      TREE_FIND_VALUE_CHECK();                                                                         \
       val = x_data[root->feature_id];                                                                  \
       root = val CMP root->value_or_unique_weight ? root->truenode_or_weight.ptr : root + 1;           \
     }                                                                                                  \
@@ -746,13 +907,18 @@ inline bool SetMembershipCheck(T1 val, T2 mask) {
 template <typename InputType, typename ThresholdType, typename OutputType>
 TreeNodeElement<ThresholdType>*
 TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ProcessTreeNodeLeave(
-    TreeNodeElement<ThresholdType>* root, const InputType* x_data) const {
+    TreeNodeElement<ThresholdType>* root, const InputType* x_data, const InputType*
+#ifndef NDEBUG  // if debug build
+                                                                       x_data_end
+#endif
+) const {
   InputType val;
   if (same_mode_) {
     switch (root->mode()) {
       case NODE_MODE_ORT::BRANCH_LEQ:
         if (has_missing_tracks_) {
           while (root->is_not_leaf()) {
+            TREE_FIND_VALUE_CHECK();
             val = x_data[root->feature_id];
             root = (val <= root->value_or_unique_weight || (root->is_missing_track_true() && _isnan_(val)))
                        ? root->truenode_or_weight.ptr
@@ -760,6 +926,7 @@ TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ProcessTreeNodeLeave(
           }
         } else {
           while (root->is_not_leaf()) {
+            TREE_FIND_VALUE_CHECK();
             val = x_data[root->feature_id];
             root = val <= root->value_or_unique_weight ? root->truenode_or_weight.ptr : root + 1;
           }
@@ -783,6 +950,7 @@ TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ProcessTreeNodeLeave(
       case NODE_MODE_ORT::BRANCH_MEMBER:
         if (has_missing_tracks_) {
           while (root->is_not_leaf()) {
+            TREE_FIND_VALUE_CHECK();
             val = x_data[root->feature_id];
             root = (SetMembershipCheck(val, root->value_or_unique_weight) || (root->is_missing_track_true() && _isnan_(val)))
                        ? root->truenode_or_weight.ptr
@@ -790,16 +958,40 @@ TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ProcessTreeNodeLeave(
           }
         } else {
           while (root->is_not_leaf()) {
+            TREE_FIND_VALUE_CHECK();
             val = x_data[root->feature_id];
             root = SetMembershipCheck(val, root->value_or_unique_weight) ? root->truenode_or_weight.ptr : root + 1;
           }
         }
+        break;
+      case NODE_MODE_ORT::BRANCH_MEMBER_BIGSET:
+        // The threshold or node value (stored in value_or_unique_weight) in an index of a set in `bigsets`.
+        // val is the feature value, method isIn checks whether the value is in the set.
+        if (has_missing_tracks_) {
+          while (root->is_not_leaf()) {
+            TREE_FIND_VALUE_CHECK();
+            val = x_data[root->feature_id];
+            root = (GetCategorySet(root->value_or_unique_weight).isIn(val) || (root->is_missing_track_true() && _isnan_(val)))
+                       ? root->truenode_or_weight.ptr
+                       : root + 1;
+          }
+        } else {
+          while (root->is_not_leaf()) {
+            TREE_FIND_VALUE_CHECK();
+            val = x_data[root->feature_id];
+            root = GetCategorySet(root->value_or_unique_weight).isIn(val) ? root->truenode_or_weight.ptr : root + 1;
+          }
+        }
+        break;
       case NODE_MODE_ORT::LEAF:
         break;
+      default:
+        ORT_THROW("Unknown node mode in TreeEnsembleCommon::ProcessTreeNodeLeave: ", static_cast<int>(root->mode()));
     }
   } else {  // Different rules to compare to node thresholds.
     ThresholdType threshold;
-    while (1) {
+    while (root->is_not_leaf()) {
+      TREE_FIND_VALUE_CHECK();
       val = x_data[root->feature_id];
       threshold = root->value_or_unique_weight;
       switch (root->mode()) {
@@ -832,8 +1024,15 @@ TreeEnsembleCommon<InputType, ThresholdType, OutputType>::ProcessTreeNodeLeave(
                      ? root->truenode_or_weight.ptr
                      : root + 1;
           break;
-        case NODE_MODE_ORT::LEAF:
-          return root;
+        case NODE_MODE_ORT::BRANCH_MEMBER_BIGSET:
+          // The threshold or node value (stored in value_or_unique_weight) in an index of a set in `bigsets`.
+          // val is the feature value, method isIn checks whether the value is in the set.
+          root = (GetCategorySet(root->value_or_unique_weight).isIn(val) || (root->is_missing_track_true() && _isnan_(val)))
+                     ? root->truenode_or_weight.ptr
+                     : root + 1;
+          break;
+        default:
+          ORT_THROW("Unknown node mode in TreeEnsembleCommon::ProcessTreeNodeLeave: ", static_cast<int>(root->mode()));
       }
     }
   }
@@ -885,9 +1084,11 @@ Status TreeEnsembleCommonClassifier<InputType, ThresholdType, OutputType>::Init(
   weights_are_all_positive_ = true;
   for (size_t i = 0, end = attributes.target_class_ids.size(); i < end; ++i) {
     weights_classes.insert(attributes.target_class_ids[i]);
-    if (weights_are_all_positive_ && (!attributes.target_class_weights.empty() ? attributes.target_class_weights[i]
-                                                                               : attributes.target_class_weights_as_tensor[i]) < 0)
+    if (weights_are_all_positive_ && (attributes.target_class_weights_as_tensor.empty()
+                                          ? static_cast<ThresholdType>(attributes.target_class_weights[i])
+                                          : attributes.target_class_weights_as_tensor[i]) < 0) {
       weights_are_all_positive_ = false;
+    }
   }
   binary_case_ = this->n_targets_or_classes_ == 2 && weights_classes.size() == 1;
   if (!classlabels_strings_.empty()) {

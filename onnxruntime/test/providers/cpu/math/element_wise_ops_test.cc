@@ -6,14 +6,21 @@
 #include "test/util/include/default_providers.h"
 #include "test/util/include/current_test_name.h"
 #include "test/util/include/test_utils.h"
-#include "test/framework/test_utils.h"
+#include "test/unittest_util/framework_test_utils.h"
 #include "test/common/dnnl_op_test_utils.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/common/trt_op_test_utils.h"
+#include "test/common/random_generator.h"
 #include "core/util/math.h"
+#include "core/session/onnxruntime_session_options_config_keys.h"
 #include <algorithm>
 #include <limits>
 #include <math.h>
+#include <type_traits>
+
+#ifdef USE_DML
+#include "core/providers/dml/dml_session_options_config_keys.h"
+#endif
 
 namespace onnxruntime {
 namespace test {
@@ -39,8 +46,6 @@ void TestBinaryFloat16(const char* op_name,
     execution_providers.push_back(DefaultCoreMLExecutionProvider(true));
 #elif USE_CUDA
     execution_providers.push_back(DefaultCudaExecutionProvider());
-#elif USE_ROCM
-    execution_providers.push_back(DefaultRocmExecutionProvider());
 #endif
     if (execution_providers.size() > 0) {
       OpTester tester(op_name, 14);
@@ -55,8 +60,6 @@ void TestBinaryFloat16(const char* op_name,
     std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
 #ifdef USE_CUDA
     execution_providers.push_back(DefaultCudaExecutionProvider());
-#elif USE_ROCM
-    execution_providers.push_back(DefaultRocmExecutionProvider());
 #endif
 
     if (enable_bf16 && execution_providers.size() > 0) {
@@ -83,8 +86,6 @@ void TestUnaryFloat16(const char* op_name,
     execution_providers.push_back(DefaultCoreMLExecutionProvider(true));
 #elif USE_CUDA
     execution_providers.push_back(DefaultCudaExecutionProvider());
-#elif USE_ROCM
-    execution_providers.push_back(DefaultRocmExecutionProvider());
 #endif
     if (execution_providers.size() > 0) {
       OpTester tester(op_name, opset);
@@ -99,8 +100,6 @@ void TestUnaryFloat16(const char* op_name,
     std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
 #ifdef USE_CUDA
     execution_providers.push_back(DefaultCudaExecutionProvider());
-#elif USE_ROCM
-    execution_providers.push_back(DefaultRocmExecutionProvider());
 #endif
 
     if (run_bf16 && execution_providers.size() > 0) {
@@ -937,6 +936,56 @@ TEST(MathOpTest, Div_uint64) {
   test.Run();
 }
 
+TEST(MathOpTest, Div_int8_by_zero) {
+  OpTester test("Div", 14);
+  test.AddInput<int8_t>("A", {3}, {4, 8, 8});
+  test.AddInput<int8_t>("B", {3}, {1, 0, 2});
+  test.AddOutput<int8_t>("C", {3}, {0, 0, 0});
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure,
+           "Integer division by zero",
+           {}, nullptr, &execution_providers);
+}
+
+TEST(MathOpTest, Div_int32_by_zero) {
+  OpTester test("Div");
+  test.AddInput<int32_t>("A", {3}, {4, 8, 8});
+  test.AddInput<int32_t>("B", {3}, {1, 0, 2});
+  test.AddOutput<int32_t>("C", {3}, {0, 0, 0});
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure,
+           "Integer division by zero",
+           {}, nullptr, &execution_providers);
+}
+
+TEST(MathOpTest, Div_int64_by_zero_scalar) {
+  // Scalar divisor of 0 (the exact scenario from the bug report)
+  OpTester test("Div");
+  test.AddInput<int64_t>("A", {3}, {4, 8, 8});
+  test.AddInput<int64_t>("B", {}, {0});
+  test.AddOutput<int64_t>("C", {3}, {0, 0, 0});
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure,
+           "Integer division by zero",
+           {}, nullptr, &execution_providers);
+}
+
+TEST(MathOpTest, Div_int32_by_zero_constant_initializer) {
+  // Divisor is a constant initializer — validated once at kernel creation time
+  OpTester test("Div");
+  test.AddInput<int32_t>("A", {3}, {4, 8, 8});
+  test.AddInput<int32_t>("B", {3}, {1, 0, 2}, true);  // is_initializer = true
+  test.AddOutput<int32_t>("C", {3}, {0, 0, 0});
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure,
+           "Integer division by zero",
+           {}, nullptr, &execution_providers);
+}
+
 TEST(MathOpTest, Div_float) {
   OpTester test("Div");
   std::vector<int64_t> dims{2, 3};
@@ -970,6 +1019,27 @@ TEST(MathOpTest, Abs) {
   test.AddOutput<float>("Y", dims, {1.0f, 2.0f, 0.0f, 10.0f});
   test.Run();
 }
+
+#ifdef USE_CUDA
+TEST(MathOpTest, Abs_Cuda_CanonicalizesSignedZero) {
+  OpTester test("Abs");
+  test.AddInput<float>("X", {2}, {0.0f, -0.0f});
+  test.AddOutput<float>("Y", {2}, {0.0f, 0.0f});
+  test.SetCustomOutputVerifier([](const std::vector<OrtValue>& fetches,
+                                  const std::string& /*provider_type*/) {
+    ASSERT_EQ(fetches.size(), 1u);
+    ASSERT_TRUE(fetches[0].IsTensor());
+
+    const auto* output = fetches[0].Get<Tensor>().Data<float>();
+    EXPECT_FALSE(std::signbit(output[0])) << "Abs(+0.0f) must be +0.0f";
+    EXPECT_FALSE(std::signbit(output[1])) << "Abs(-0.0f) must be +0.0f";
+  });
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+#endif  // USE_CUDA
 
 #if defined(USE_CUDA) || defined(USE_DNNL)
 TEST(MathOpTest, Abs_bfloat16) {
@@ -1298,10 +1368,87 @@ TEST(MathOpTest, Pow_Float_15) {
   test.Run();
 }
 
-#if defined(USE_DNNL)
+#ifdef USE_CUDA
+static void TestCudaPowReciprocalSqrt(int opset,
+                                      const std::vector<int64_t>& base_shape,
+                                      const std::vector<float>& bases,
+                                      const std::vector<int64_t>& exponent_shape,
+                                      const std::vector<float>& exponents,
+                                      const std::vector<int64_t>& output_shape,
+                                      const std::vector<float>& expected,
+                                      bool constant_exponent = false) {
+  OpTester test("Pow", opset);
+  test.AddInput<float>("X", base_shape, bases);
+  test.AddInput<float>("Y", exponent_shape, exponents, constant_exponent);
+  test.AddOutput<float>("Z", output_shape, expected);
+  test.SetCustomOutputVerifier([expected](const std::vector<OrtValue>& fetches, const std::string& provider_type) {
+    ASSERT_EQ(provider_type, kCudaExecutionProvider);
+    ASSERT_EQ(fetches.size(), 1u);
+    const auto& tensor = fetches[0].Get<Tensor>();
+    ASSERT_EQ(tensor.Shape().Size(), static_cast<int64_t>(expected.size()));
+    const auto* actual = tensor.Data<float>();
+    for (size_t i = 0; i < expected.size(); ++i) {
+      if (std::isnan(expected[i])) {
+        EXPECT_TRUE(std::isnan(actual[i])) << "output index " << i;
+      } else {
+        EXPECT_EQ(actual[i], expected[i]) << "output index " << i;
+        EXPECT_EQ(std::signbit(actual[i]), std::signbit(expected[i])) << "output index " << i;
+      }
+    }
+  });
+  SessionOptions options;
+  ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(options).ConfigEp(DefaultCudaExecutionProvider()).RunWithConfig();
+}
+
+TEST(MathOpTest, Pow_ReciprocalSqrt_CUDA) {
+  // Direct CUDA rsqrtf rounding, including values where powf differs by one ULP.
+  const std::vector<float> bases{0x1p-7f, 0x1.2cc1ap-4f, 0x1.577fc2p+0f,
+                                 std::numeric_limits<float>::min(), std::numeric_limits<float>::max(), 4.0f};
+  const std::vector<float> expected{0x1.6a09e4p+3f, 0x1.d85ecap+1f, 0x1.ba0146p-1f,
+                                    0x1p+63f, 0x1p-64f, 0.5f};
+  for (int opset : {7, 12, 15}) {
+    for (bool constant : {false, true}) {
+      TestCudaPowReciprocalSqrt(opset, {2, 3}, bases, {}, {-0.5f}, {2, 3}, expected, constant);
+      TestCudaPowReciprocalSqrt(opset, {2, 3}, bases, {2, 3}, std::vector<float>(6, -0.5f),
+                                {2, 3}, expected, constant);
+      TestCudaPowReciprocalSqrt(opset, {2, 3}, bases, {3}, std::vector<float>(3, -0.5f),
+                                {2, 3}, expected, constant);
+    }
+  }
+}
+
+TEST(MathOpTest, Pow_ReciprocalSqrt_EdgeCases_CUDA) {
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  // The smallest subnormal distinguishes the powf fallback from direct rsqrtf.
+  const std::vector<float> bases{0.0f, -0.0f, inf, -inf, -4.0f, nan, 0x1p-149f, -0x1p-149f};
+  const std::vector<float> expected{inf, inf, 0.0f, 0.0f, nan, nan, 0x1.6a09e6p+74f, nan};
+  for (int opset : {7, 12, 15}) {
+    TestCudaPowReciprocalSqrt(opset, {8}, bases, {}, {-0.5f}, {8}, expected);
+    TestCudaPowReciprocalSqrt(opset, {8}, bases, {8}, std::vector<float>(8, -0.5f), {8}, expected);
+    TestCudaPowReciprocalSqrt(opset, {0, 3}, {}, {}, {-0.5f}, {0, 3}, {});
+  }
+}
+
+TEST(MathOpTest, Pow_ReciprocalSqrt_MixedExponents_CUDA) {
+  for (int opset : {7, 12, 15}) {
+    TestCudaPowReciprocalSqrt(opset, {2, 1}, {4.0f, 16.0f}, {1, 4}, {-0.5f, 0.5f, 2.0f, -1.0f},
+                              {2, 4}, {0.5f, 2.0f, 16.0f, 0.25f, 0.25f, 4.0f, 256.0f, 0.0625f});
+  }
+}
+#endif
+
+#if defined(USE_DNNL) || defined(USE_CUDA)
 TEST(MathOpTest, Pow_bfloat16_15) {
 #ifdef USE_DNNL
   if (!DnnlHasBF16Support()) {
+    LOGS_DEFAULT(WARNING) << "Hardware does NOT support BF16";
+    return;
+  }
+#endif
+#ifdef USE_CUDA
+  if (!CudaHasBF16Support()) {
     LOGS_DEFAULT(WARNING) << "Hardware does NOT support BF16";
     return;
   }
@@ -1319,6 +1466,9 @@ TEST(MathOpTest, Pow_bfloat16_15) {
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
 #if defined(USE_DNNL)
   execution_providers.push_back(DefaultDnnlExecutionProvider());
+#endif
+#if defined(USE_CUDA)
+  execution_providers.push_back(DefaultCudaExecutionProvider());
 #endif
   test_bf16.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
@@ -1429,7 +1579,7 @@ TEST(MathOpTest, Pow_float16_float16) {
                     dims, {1.0f, 256.0f, 2.0f, 1.0f}, false);
 }
 
-#if defined(USE_CUDA) || defined(USE_ROCM) || defined(USE_COREML)
+#if defined(USE_CUDA) || defined(USE_COREML)
 TEST(MathOpTest, Pow_float_float16) {
   OpTester test("Pow", 12);
   std::vector<int64_t> dims{4};
@@ -1441,42 +1591,10 @@ TEST(MathOpTest, Pow_float_float16) {
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
 #ifdef USE_CUDA
   execution_providers.push_back(DefaultCudaExecutionProvider());
-#elif USE_ROCM
-  execution_providers.push_back(DefaultRocmExecutionProvider());
 #elif USE_COREML
   execution_providers.push_back(DefaultCoreMLExecutionProvider(true));
 #endif
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
-}
-#endif
-
-#if defined(USE_WEBGPU)
-// WebGPU EP currently handles a special case for supporting Pow op:
-// A Pow followed by a Cast to int64 type.
-TEST(MathOpTest, Pow_float_sqrt) {
-  const ORTCHAR_T* model_file_name = ORT_TSTR("testdata/webgpu_pow_cast_test.onnx");
-  AllocatorPtr allocator = std::make_shared<CPUAllocator>();
-
-  std::vector<int64_t> dims_x = {1};
-  std::vector<float> values_x = {576.};
-  OrtValue ml_value_x;
-  CreateMLValue<float>(allocator, dims_x, values_x, &ml_value_x);
-
-  std::vector<int64_t> dims_y = {1};
-  std::vector<float> values_y = {0.5};
-  OrtValue ml_value_y;
-  CreateMLValue<float>(allocator, dims_y, values_y, &ml_value_y);
-
-  NameMLValMap feeds;
-  feeds.insert(std::make_pair("x", ml_value_x));
-  feeds.insert(std::make_pair("y", ml_value_y));
-
-  EPVerificationParams verification_params{};
-
-  RunAndVerifyOutputsWithEP(model_file_name, CurrentTestName(),
-                            DefaultWebGpuExecutionProvider(),
-                            feeds,
-                            verification_params);
 }
 #endif
 
@@ -2260,6 +2378,63 @@ TEST(MathOpTest, Min_13_Float16_with_scalar_Nan) {
                      std::numeric_limits<float>::quiet_NaN(),
                      std::numeric_limits<float>::quiet_NaN()});
 }
+
+// EP-agnostic int64 coverage for the binary ops this change newly gates on the WebGPU enableInt64
+// option (Mul, Div, Greater, Less, GreaterOrEqual, LessOrEqual). Running through the default
+// providers exercises every capable EP -- including WebGPU, for which the test harness enables
+// int64 (see DefaultWebGpuExecutionProvider and the dynamic plugin EP config in test_main.cc), so
+// no WebGPU-specific operator cases are needed. Values stay within the int32 range and include the
+// -1 (all-ones) pattern, so EPs that implement int64 on 32-bit lanes (e.g. WebGPU) still produce
+// correct results. Min/Max int64 are already covered by the generic Min_12_Int64/Max_12_Int64
+// cases above. TensorRT/OpenVINO are excluded to match those existing int64 element-wise cases.
+TEST(MathOpTest, Mul_Int64) {
+  OpTester test("Mul", 14);
+  test.AddInput<int64_t>("A", {3}, {-1, 100, 7});
+  test.AddInput<int64_t>("B", {3}, {5, 3, -2});
+  test.AddOutput<int64_t>("C", {3}, {-5, 300, -14});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(MathOpTest, Div_Int64) {
+  OpTester test("Div", 14);
+  test.AddInput<int64_t>("A", {3}, {-1, 100, -20});
+  test.AddInput<int64_t>("B", {3}, {1, 5, 4});
+  test.AddOutput<int64_t>("C", {3}, {-1, 20, -5});  // integer division truncates toward zero
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(MathOpTest, Greater_Int64) {
+  OpTester test("Greater", 13);
+  test.AddInput<int64_t>("A", {3}, {5, -1, 2147483647});
+  test.AddInput<int64_t>("B", {3}, {3, 0, -100});
+  test.AddOutput<bool>("C", {3}, {true, false, true});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(MathOpTest, Less_Int64) {
+  OpTester test("Less", 13);
+  test.AddInput<int64_t>("A", {3}, {5, -1, 100});
+  test.AddInput<int64_t>("B", {3}, {3, 0, 200});
+  test.AddOutput<bool>("C", {3}, {false, true, true});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(MathOpTest, GreaterOrEqual_Int64) {
+  OpTester test("GreaterOrEqual", 16);
+  test.AddInput<int64_t>("A", {3}, {5, 5, -1});
+  test.AddInput<int64_t>("B", {3}, {5, 3, 0});
+  test.AddOutput<bool>("C", {3}, {true, true, false});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(MathOpTest, LessOrEqual_Int64) {
+  OpTester test("LessOrEqual", 16);
+  test.AddInput<int64_t>("A", {3}, {5, 5, -1});
+  test.AddInput<int64_t>("B", {3}, {5, 3, 0});
+  test.AddOutput<bool>("C", {3}, {true, false, true});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
 TEST(MathOpTest, Max_6) {
   OpTester test("Max", 6);
   std::vector<int64_t> dims{3, 3};
@@ -3624,6 +3799,127 @@ TEST(MathOpTest, Equal_string) {
   test.Run();
 }
 
+#ifdef USE_CUDA
+// Opset 19 tests for numeric types (CUDA EP)
+TEST(MathOpTest, Equal_19_bool) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    return;
+  }
+
+  OpTester test("Equal", 19);
+  std::vector<int64_t> dims{4};
+  test.AddInput<bool>("A", dims, {false, true, false, true});
+  test.AddInput<bool>("B", dims, {false, false, true, true});
+  test.AddOutput<bool>("C", dims, {true, false, false, true});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(MathOpTest, Equal_19_int32) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    return;
+  }
+
+  OpTester test("Equal", 19);
+  std::vector<int64_t> dims{4};
+  test.AddInput<int32_t>("A", dims, {1, 0, -1, -1});
+  test.AddInput<int32_t>("B", dims, {1, 1, 2, -1});
+  test.AddOutput<bool>("C", dims, {true, false, false, true});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(MathOpTest, Equal_19_int64) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    return;
+  }
+
+  OpTester test("Equal", 19);
+  std::vector<int64_t> dims{4};
+  test.AddInput<int64_t>("A", dims, {1, 0, -1, -1});
+  test.AddInput<int64_t>("B", dims, {1, 1, 2, -1});
+  test.AddOutput<bool>("C", dims, {true, false, false, true});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(MathOpTest, Equal_19_float) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    return;
+  }
+
+  OpTester test("Equal", 19);
+  std::vector<int64_t> dims{4};
+  test.AddInput<float>("A", dims, {1.0f, 0.0f, -1.0f, -1.0f});
+  test.AddInput<float>("B", dims, {1.0f, 1.0f, 2.0f, -1.0f});
+  test.AddOutput<bool>("C", dims, {true, false, false, true});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(MathOpTest, Equal_19_double) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    return;
+  }
+
+  OpTester test("Equal", 19);
+  std::vector<int64_t> dims{4};
+  test.AddInput<double>("A", dims, {1.0, 0.0, -1.0, -1.0});
+  test.AddInput<double>("B", dims, {1.0, 1.0, 2.0, -1.0});
+  test.AddOutput<bool>("C", dims, {true, false, false, true});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(MathOpTest, Equal_19_float16) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    return;
+  }
+
+  OpTester test("Equal", 19);
+  std::vector<int64_t> dims{4};
+  test.AddInput<MLFloat16>("A", dims, {MLFloat16(1.0f), MLFloat16(0.0f), MLFloat16(-1.0f), MLFloat16(-1.0f)});
+  test.AddInput<MLFloat16>("B", dims, {MLFloat16(1.0f), MLFloat16(1.0f), MLFloat16(2.0f), MLFloat16(-1.0f)});
+  test.AddOutput<bool>("C", dims, {true, false, false, true});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(MathOpTest, Equal_19_broadcastAB) {
+  auto cuda_ep = DefaultCudaExecutionProvider();
+  if (!cuda_ep) {
+    return;
+  }
+
+  OpTester test("Equal", 19);
+  test.AddInput<int32_t>("A", {4, 2}, {1, 0, -1, -1, 1, 1, -1, 0});
+  test.AddInput<int32_t>("B", {2}, {1, 1});
+  test.AddOutput<bool>("C", {4, 2}, {true, false, false, false, true, true, false, false});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_ep));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+#endif
+
 #if defined(USE_DNNL)
 TEST(MathOpTest, Equal_bfloat16) {
 #ifdef USE_DNNL
@@ -3688,6 +3984,74 @@ TEST(MathOpTest, Equal_multidirectional_broadcastAB_bool) {
   test.AddInput<bool>("B", {2}, {true, true});
   test.AddOutput<bool>("C", {4, 2}, {true, true, false, false, false, false, false, false});
   test.Run();
+}
+
+TEST(MathOpTest, Max_12_Int8) {
+  OpTester test("Max", 12);
+  test.AddInput<int8_t>("data_0", {1, 3},
+                        {1, 2, 3});
+  test.AddInput<int8_t>("data_2", {3, 3},
+                        {10, 20, 30,
+                         40, 50, 60,
+                         70, 80, 90});
+  test.AddInput<int8_t>("data_1", {3, 1},
+                        {-1, -2, 127});
+  test.AddOutput<int8_t>("max", {3, 3},
+                         {10, 20, 30,
+                          40, 50, 60,
+                          127, 127, 127});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(MathOpTest, Max_12_UInt8) {
+  OpTester test("Max", 12);
+  test.AddInput<uint8_t>("data_0", {1, 3},
+                         {1, 20, 30});
+  test.AddInput<uint8_t>("data_2", {3, 3},
+                         {10, 20, 30,
+                          40, 50, 60,
+                          70, 80, 90});
+  test.AddInput<uint8_t>("data_1", {3, 1},
+                         {100, 20, 30});
+  test.AddOutput<uint8_t>("max", {3, 3},
+                          {100, 100, 100,
+                           40, 50, 60,
+                           70, 80, 90});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
+}
+
+TEST(MathOpTest, Min_12_Int8) {
+  OpTester test("Min", 12);
+  test.AddInput<int8_t>("data_0", {1, 3},
+                        {1, 2, 3});
+  test.AddInput<int8_t>("data_2", {3, 3},
+                        {10, 20, 30,
+                         40, 50, 60,
+                         -70, -80, -90});
+  test.AddInput<int8_t>("data_1", {3, 1},
+                        {-1, 20, 127});
+  test.AddOutput<int8_t>("min", {3, 3},
+                         {-1, -1, -1,
+                          1, 2, 3,
+                          -70, -80, -90});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(MathOpTest, Min_12_UInt8) {
+  OpTester test("Min", 12);
+  test.AddInput<uint8_t>("data_0", {1, 3},
+                         {1, 20, 30});
+  test.AddInput<uint8_t>("data_2", {3, 3},
+                         {10, 20, 30,
+                          40, 50, 60,
+                          70, 80, 90});
+  test.AddInput<uint8_t>("data_1", {3, 1},
+                         {1, 20, 30});
+  test.AddOutput<uint8_t>("min", {3, 3},
+                          {1, 1, 1,
+                           1, 20, 20,
+                           1, 20, 30});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});
 }
 
 TEST(MathOpTest, Mean_6) {
@@ -3805,12 +4169,8 @@ TEST(MathOpTest, CosFloat) {
 }
 
 TEST(MathOpTest, CosDouble) {
-  if (DefaultCudaExecutionProvider().get() != nullptr) {  // double type not supported on CPU
-    OpTester test("Cos");
-    TrigDoubleTest<::cos>(test, {1.1, -1.1, 2.2, -2.2}, {kTensorrtExecutionProvider});
-    // Fails TensorRT unit-test because the unit tests only test one EP at a time and the TensorRT EP will not be able to find an implementation in the fall-back CPU EP,
-    // so skip it
-  }
+  OpTester test("Cos");
+  TrigDoubleTest<::cos>(test, {1.1, -1.1, 2.2, -2.2});
 }
 
 TEST(MathOpTest, CosFloat16) {
@@ -3819,6 +4179,50 @@ TEST(MathOpTest, CosFloat16) {
     TrigFloat16Test<::cosf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
   }
 }
+
+TEST(MathOpTest, Sin_Opset22) {
+  OpTester test("Sin", 22);
+  TrigFloatTest<::sinf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+}
+
+TEST(MathOpTest, Cos_Opset22) {
+  OpTester test("Cos", 22);
+  TrigFloatTest<::cosf>(test, {1.1f, -1.1f, 2.2f, -2.2f});
+}
+
+#ifdef USE_CUDA
+TEST(MathOpTest, Sin_BFloat16_Opset22_CUDA) {
+  if (!HasCudaEnvironment(530)) {
+    LOGS_DEFAULT(WARNING) << "Hardware does NOT support BF16";
+    return;
+  }
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+
+  OpTester test("Sin", 22);
+  std::vector<int64_t> dims{4};
+  test.AddInput<BFloat16>("input", dims, MakeBFloat16({1.1f, -1.1f, 2.2f, -2.2f}));
+  test.AddOutput<BFloat16>("output", dims, MakeBFloat16({std::sin(1.1f), std::sin(-1.1f), std::sin(2.2f), std::sin(-2.2f)}));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+TEST(MathOpTest, Cos_BFloat16_Opset22_CUDA) {
+  if (!HasCudaEnvironment(530)) {
+    LOGS_DEFAULT(WARNING) << "Hardware does NOT support BF16";
+    return;
+  }
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCudaExecutionProvider());
+
+  OpTester test("Cos", 22);
+  std::vector<int64_t> dims{4};
+  test.AddInput<BFloat16>("input", dims, MakeBFloat16({1.1f, -1.1f, 2.2f, -2.2f}));
+  test.AddOutput<BFloat16>("output", dims, MakeBFloat16({std::cos(1.1f), std::cos(-1.1f), std::cos(2.2f), std::cos(-2.2f)}));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+#endif
 
 TEST(MathOpTest, Tan) {
   OpTester test("Tan");
@@ -3914,6 +4318,14 @@ TEST(MathOpTest, Erf) {
   test.Run();
 }
 
+TEST(MathOpTest, Erf_f16) {
+  OpTester test("Erf", 9);
+  std::vector<int64_t> dims{2, 2};
+  test.AddInput<MLFloat16>("A", dims, MakeMLFloat16({0.5f, 1.0f, 0.7f, 2.0f}));
+  test.AddOutput<MLFloat16>("B", dims, MakeMLFloat16({0.5204999f, 0.8427008f, 0.6778012f, 0.9953223f}));
+  test.Run();
+}
+
 TEST(MathOpTest, ErfMoreData) {
   OpTester test("Erf", 9);
   std::vector<float> inputs{
@@ -3941,7 +4353,46 @@ TEST(MathOpTest, ErfMoreData) {
   test.Run();
 }
 
+TEST(MathOpTest, ErfNaN) {
+  // Regression for #28462: NaN inputs were clamped to 1.0 on the FMA3 path.
+  OpTester test("Erf", 9);
+  constexpr float qnan = std::numeric_limits<float>::quiet_NaN();
+  constexpr int64_t size = 36;
+  std::vector<int64_t> dims{size};
+  std::vector<float> inputs(size);
+  std::vector<float> outputs(size);
+  for (int64_t i = 0; i < size; ++i) {
+    if (i % 5 == 0) {
+      inputs[i] = qnan;
+      outputs[i] = qnan;
+    } else {
+      const float v = 0.1f * static_cast<float>(i - size / 2);
+      inputs[i] = v;
+      outputs[i] = std::erf(v);
+    }
+  }
+  test.AddInput<float>("A", dims, inputs);
+  test.AddOutput<float>("B", dims, outputs);
+  test.Run();
+}
+
+TEST(MathOpTest, ErfCheckMultiThreadDataChunking) {
+  OpTester test("Erf", 9);
+  static constexpr int64_t size = 100;
+  std::vector<int64_t> dims{size};
+  RandomValueGenerator random(42);
+  std::vector<float> inputs = random.Uniform<float>(dims, -5.0f, 5.0f);
+  std::vector<float> outputs(inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    outputs[i] = std::erf(inputs[i]);
+  }
+  test.AddInput<float>("A", dims, inputs);
+  test.AddOutput<float>("B", dims, outputs);
+  test.Run();
+}
+
 constexpr int ModOp_ver = 10;
+constexpr int ModOp_ver28 = 28;
 
 TEST(ModOpTest, Fmod_float_mixed_sign) {
   OpTester test("Mod", ModOp_ver);
@@ -3950,7 +4401,8 @@ TEST(ModOpTest, Fmod_float_mixed_sign) {
   test.AddInput<float>("Y", {6}, {2.1f, -3.4f, 8.0f, -2.1f, 3.4f, 5.0f});
   test.AddOutput<float>("Z", {6}, {-0.1f, 0.4f, 5.f, 0.1f, -0.4f, 3.f});
 
-  test.Run();
+  // QNN EP doesn't support Fmod
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kQnnExecutionProvider});
 }
 
 TEST(ModOpTest, Fmod_double_mixed_sign) {
@@ -3959,7 +4411,9 @@ TEST(ModOpTest, Fmod_double_mixed_sign) {
   test.AddInput<double>("X", {6}, {-4.3, 7.2, 5.0, 4.3, -7.2, 8.0});
   test.AddInput<double>("Y", {6}, {2.1f, -3.4, 8.0, -2.1, 3.4, 5.0});
   test.AddOutput<double>("Z", {6}, {-0.1, 0.4, 5., 0.1, -0.4, 3.});
-  test.Run();
+
+  // QNN EP doesn't support Fmod
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kQnnExecutionProvider});
 }
 
 TEST(ModOpTest, Fmod_float16_mixed_sign) {
@@ -3971,34 +4425,290 @@ TEST(ModOpTest, Fmod_float16_mixed_sign) {
   // The output above is {-0.1f, 0.4f, 5.f, 0.1f, -0.4f, 3.f} for float
   test.AddOutput<MLFloat16>("Z", {6}, MakeMLFloat16({-0.1015625f, 0.3984375f, 5.f, 0.1015625f, -0.3984375f, 3.f}));
 
-  test.Run();
+  // QNN EP doesn't support Fmod
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kQnnExecutionProvider});
 }
 
-#if defined(USE_CUDA) || defined(USE_ROCM)
+template <typename T>
+void TestFloorModFloatingPointOpset28(const std::vector<T>& x,
+                                      const std::vector<T>& y,
+                                      const std::vector<T>& expected) {
+  OpTester test("Mod", 28);
+  test.AddAttribute<int64_t>("fmod", 0);
+  const std::vector<int64_t> shape{static_cast<int64_t>(x.size())};
+  test.AddInput<T>("X", shape, x);
+  test.AddInput<T>("Y", shape, y);
+  test.AddOutput<T>("Z", shape, expected);
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kQnnExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(ModOpTest, FloorMod_float_mixed_sign_opset28) {
+  TestFloorModFloatingPointOpset28<float>(
+      {-4.3f, 7.2f, 5.0f, 4.3f, -7.2f, 8.0f},
+      {2.1f, -3.4f, 8.0f, -2.1f, 3.4f, 5.0f},
+      {2.0f, -3.0f, 5.0f, -2.0f, 3.0f, 3.0f});
+}
+
+TEST(ModOpTest, FloorMod_double_mixed_sign_opset28) {
+  TestFloorModFloatingPointOpset28<double>(
+      {-4.3, 7.2, 5.0, 4.3, -7.2, 8.0},
+      {2.1, -3.4, 8.0, -2.1, 3.4, 5.0},
+      {2.0, -3.0, 5.0, -2.0, 3.0, 3.0});
+}
+
+TEST(ModOpTest, FloorMod_float16_mixed_sign_opset28) {
+  TestFloorModFloatingPointOpset28<MLFloat16>(
+      MakeMLFloat16({-4.3f, 7.2f, 5.0f, 4.3f, -7.2f, 8.0f}),
+      MakeMLFloat16({2.1f, -3.4f, 8.0f, -2.1f, 3.4f, 5.0f}),
+      MakeMLFloat16({2.0f, -3.0f, 5.0f, -2.0f, 3.0f, 3.0f}));
+}
+
+TEST(ModOpTest, FloorMod_float_special_values_opset28) {
+  constexpr auto infinity = std::numeric_limits<float>::infinity();
+  constexpr auto nan = std::numeric_limits<float>::quiet_NaN();
+  TestFloorModFloatingPointOpset28<float>(
+      {6.0f, -6.0f, 5.0f, -5.0f, infinity, 1.0f, nan, 1.0f},
+      {-3.0f, 3.0f, infinity, -infinity, 2.0f, 0.0f, 2.0f, nan},
+      {-0.0f, 0.0f, 5.0f, -5.0f, nan, nan, nan, nan});
+}
+
+TEST(ModOpTest, FloorMod_opset28_provider_fallback) {
+  InlinedVector<std::unique_ptr<IExecutionProvider>> providers;
+  providers.push_back(DefaultCpuExecutionProvider());
+#ifdef USE_CANN
+  OrtCANNProviderOptions cann_options{};
+  cann_options.enable_cann_graph = 1;
+  auto cann_factory = CannProviderFactoryCreator::Create(&cann_options);
+  ASSERT_NE(cann_factory, nullptr);
+  providers.push_back(cann_factory->CreateProvider());
+#endif
+  providers.push_back(DefaultMIGraphXExecutionProvider());
+  providers.push_back(DefaultOpenVINOExecutionProvider());
+  for (auto& provider : providers) {
+    if (!provider) {
+      continue;
+    }
+    SCOPED_TRACE(provider->Type());
+    const std::vector<int64_t> shape{4};
+    const float infinity = std::numeric_limits<float>::infinity();
+    const std::vector<float> x{-5.0f, 5.0f, -5.0f, 5.0f};
+    const std::vector<float> y{3.0f, -3.0f, infinity, -infinity};
+    OpTester test("Mod", 28);
+    test.AddAttribute<int64_t>("fmod", 0);
+    test.AddInput<float>("X", shape, x);
+    test.AddInput<float>("Y", shape, y);
+    test.AddOutput<float>("Z", shape, {1.0f, -1.0f, infinity, -infinity});
+    test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+    std::string model_data;
+    auto& model = test.BuildModel();
+    ASSERT_STATUS_OK(model.MainGraph().Resolve());
+    model.ToProto().SerializeToString(&model_data);
+    EPVerificationParams params;
+    params.ep_node_assignment = provider->Type() == kCpuExecutionProvider
+                                    ? ExpectedEPNodeAssignment::All
+                                    : ExpectedEPNodeAssignment::None;
+    RunAndVerifyOutputsWithEP(
+        AsByteSpan(model_data.data(), model_data.size()), CurrentTestName(), std::move(provider),
+        {{"X", CreateInputOrtValueOnCPU<float>(shape, x)}, {"Y", CreateInputOrtValueOnCPU<float>(shape, y)}},
+        params);
+  }
+}
+
+#if defined(USE_CUDA)
 TEST(ModOpTest, Fmod_bfloat16_mixed_sign) {
   OpTester test("Mod", 13);
   test.AddAttribute<int64_t>("fmod", 1);
-  // Due to BFloat16's precision, if the result is too small, it's not easy get pass for both CUDA and ROCm.
+  // Due to BFloat16's precision, if the result is too small, it's not easy get pass for both CUDA.
   test.AddInput<BFloat16>("X", {4}, MakeBFloat16({8.0f, 5.0f, -8.0f, 8.0f}));
   test.AddInput<BFloat16>("Y", {4}, MakeBFloat16({-3.4f, 8.0f, 3.4f, 5.0f}));
   test.AddOutput<BFloat16>("Z", {4}, MakeBFloat16({1.2f, 5.f, -1.2f, 3.f}));
   std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
 #ifdef USE_CUDA
   execution_providers.push_back(DefaultCudaExecutionProvider());
-#elif USE_ROCM
-  execution_providers.push_back(DefaultRocmExecutionProvider());
 #endif
   test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
 }
 #endif
+
+TEST(ModOpTest, FloorMod_float_mixed_sign) {
+  OpTester test("Mod", ModOp_ver28);
+  test.AddInput<float>("X", {6}, {-4.3f, 7.2f, 5.0f, 4.3f, -7.2f, 8.0f});
+  test.AddInput<float>("Y", {6}, {2.1f, -3.4f, 8.0f, -2.1f, 3.4f, 5.0f});
+  test.AddOutput<float>("Z", {6}, {2.0f, -3.0f, 5.0f, -2.0f, 3.0f, 3.0f});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kTensorrtExecutionProvider, kQnnExecutionProvider});
+}
+
+TEST(ModOpTest, FloorMod_double_mixed_sign) {
+  OpTester test("Mod", ModOp_ver28);
+  test.AddInput<double>("X", {6}, {-4.3, 7.2, 5.0, 4.3, -7.2, 8.0});
+  test.AddInput<double>("Y", {6}, {2.1, -3.4, 8.0, -2.1, 3.4, 5.0});
+  test.AddOutput<double>("Z", {6}, {2.0, -3.0, 5.0, -2.0, 3.0, 3.0});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kTensorrtExecutionProvider, kQnnExecutionProvider});
+}
+
+TEST(ModOpTest, FloorMod_float16_mixed_sign) {
+  OpTester test("Mod", ModOp_ver28);
+  test.AddInput<MLFloat16>("X", {6}, MakeMLFloat16({-4.3f, 7.2f, 5.0f, 4.3f, -7.2f, 8.0f}));
+  test.AddInput<MLFloat16>("Y", {6}, MakeMLFloat16({2.1f, -3.4f, 8.0f, -2.1f, 3.4f, 5.0f}));
+  test.AddOutput<MLFloat16>("Z", {6}, MakeMLFloat16({2.0f, -3.0f, 5.0f, -2.0f, 3.0f, 3.0f}));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kTensorrtExecutionProvider, kQnnExecutionProvider});
+}
+
+TEST(ModOpTest, FloorMod_float_edge_cases) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  OpTester test("Mod", ModOp_ver28);
+  test.AddInput<float>("X", {14},
+                       {0.0f, -0.0f, 0.0f, -0.0f, -3.0f, 3.0f, -1.0f, 1.0f,
+                        inf, -inf, 1.0f, 1.0f, nan, 1.0f});
+  test.AddInput<float>("Y", {14},
+                       {-2.0f, 2.0f, 2.0f, -2.0f, inf, inf, -inf, -inf,
+                        2.0f, 2.0f, 0.0f, -0.0f, 2.0f, nan});
+  test.AddOutput<float>("Z", {14},
+                        {-0.0f, 0.0f, 0.0f, -0.0f, inf, 3.0f, -1.0f, -inf,
+                         nan, nan, nan, nan, nan, nan});
+  test.SetCustomOutputVerifier([](const std::vector<OrtValue>& fetches,
+                                  const std::string& /*provider_type*/) {
+    ASSERT_EQ(fetches.size(), 1u);
+    ASSERT_TRUE(fetches[0].IsTensor());
+    const float* output = fetches[0].Get<Tensor>().Data<float>();
+
+    EXPECT_EQ(output[0], 0.0f);
+    EXPECT_TRUE(std::signbit(output[0]));
+    EXPECT_EQ(output[1], 0.0f);
+    EXPECT_FALSE(std::signbit(output[1]));
+    EXPECT_EQ(output[2], 0.0f);
+    EXPECT_FALSE(std::signbit(output[2]));
+    EXPECT_EQ(output[3], 0.0f);
+    EXPECT_TRUE(std::signbit(output[3]));
+    EXPECT_EQ(output[4], std::numeric_limits<float>::infinity());
+    EXPECT_EQ(output[5], 3.0f);
+    EXPECT_EQ(output[6], -1.0f);
+    EXPECT_EQ(output[7], -std::numeric_limits<float>::infinity());
+    for (size_t i = 8; i < 14; ++i) {
+      EXPECT_TRUE(std::isnan(output[i])) << "output index " << i;
+    }
+  });
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kTensorrtExecutionProvider, kQnnExecutionProvider});
+}
+
+#ifdef USE_DML
+template <typename T>
+void TestDirectMLFloorModBroadcast() {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  const std::vector<T> x{T(0.0f), T(-0.0f), T(6.0f), T(-6.0f), T(3.0f),
+                         T(-3.0f), T(inf), T(-inf), T(nan), T(1.0f)};
+  const std::vector<T> y{T(2.0f), T(-2.0f), T(inf), T(-inf), T(0.0f), T(-0.0f), T(nan)};
+  const std::vector<float> expected{
+      0.0f, -0.0f, 0.0f, -0.0f, nan, nan, nan,
+      0.0f, -0.0f, 0.0f, -0.0f, nan, nan, nan,
+      0.0f, -0.0f, 6.0f, -inf, nan, nan, nan,
+      0.0f, -0.0f, inf, -6.0f, nan, nan, nan,
+      1.0f, -1.0f, 3.0f, -inf, nan, nan, nan,
+      1.0f, -1.0f, inf, -3.0f, nan, nan, nan,
+      nan, nan, nan, nan, nan, nan, nan,
+      nan, nan, nan, nan, nan, nan, nan,
+      nan, nan, nan, nan, nan, nan, nan,
+      1.0f, -1.0f, 1.0f, -inf, nan, nan, nan};
+  std::vector<T> typed_expected;
+  typed_expected.reserve(expected.size());
+  for (float value : expected) {
+    typed_expected.emplace_back(value);
+  }
+  for (bool disable_fusion : {false, true}) {
+    SCOPED_TRACE(disable_fusion ? "standalone kernel" : "fused graph");
+    OpTester test("Mod", 28);
+    test.AddAttribute<int64_t>("fmod", 0);
+    test.AddInput<T>("X", {10, 1}, x);
+    test.AddInput<T>("Y", {1, 7}, y);
+    test.AddOutput<T>("Z", {10, 7}, typed_expected);
+    test.SetCustomOutputVerifier([&expected](const std::vector<OrtValue>& fetches,
+                                             const std::string& provider_type) {
+      ASSERT_EQ(provider_type, kDmlExecutionProvider);
+      ASSERT_EQ(fetches.size(), 1u);
+      const auto& tensor = fetches[0].Get<Tensor>();
+      ASSERT_EQ(tensor.Shape().Size(), static_cast<int64_t>(expected.size()));
+      const T* output = tensor.Data<T>();
+      for (size_t i = 0; i < expected.size(); ++i) {
+        const float actual = static_cast<float>(output[i]);
+        if (std::isnan(expected[i])) {
+          EXPECT_TRUE(std::isnan(actual)) << "output index " << i;
+        } else {
+          EXPECT_EQ(actual, expected[i]) << "output index " << i;
+          EXPECT_EQ(std::signbit(actual), std::signbit(expected[i])) << "output index " << i;
+        }
+      }
+    });
+    SessionOptions options;
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(
+        kOrtSessionOptionsConfigDisableDmlGraphFusion, disable_fusion ? "1" : "0"));
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(options).ConfigEp(DefaultDmlExecutionProvider()).RunWithConfig();
+  }
+}
+
+TEST(ModOpTest, FloorMod_DirectML_float_broadcast) {
+  TestDirectMLFloorModBroadcast<float>();
+}
+
+TEST(ModOpTest, FloorMod_DirectML_float16_broadcast) {
+  TestDirectMLFloorModBroadcast<MLFloat16>();
+}
+#endif
+
+TEST(ModOpTest, Signed_integer_overflow_case) {
+  OpTester test("Mod", ModOp_ver28);
+  test.AddInput<int32_t>("X", {2}, {std::numeric_limits<int32_t>::min(), 7});
+  test.AddInput<int32_t>("Y", {2}, {-1, -3});
+  test.AddOutput<int32_t>("Z", {2}, {0, -2});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kTensorrtExecutionProvider, kQnnExecutionProvider});
+}
+
+TEST(ModOpTest, Signed_integer_overflow_case_fmod) {
+  OpTester test("Mod", ModOp_ver28);
+  test.AddAttribute<int64_t>("fmod", 1);
+  test.AddInput<int32_t>("X", {2}, {std::numeric_limits<int32_t>::min(), 7});
+  test.AddInput<int32_t>("Y", {2}, {-1, -3});
+  test.AddOutput<int32_t>("Z", {2}, {0, 1});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kTensorrtExecutionProvider, kQnnExecutionProvider});
+}
+
+TEST(ModOpTest, Int64_fmod_precision) {
+  OpTester test("Mod", ModOp_ver28);
+  test.AddAttribute<int64_t>("fmod", 1);
+  test.AddInput<int64_t>("X", {1}, {9007199254740993LL});
+  test.AddInput<int64_t>("Y", {1}, {10});
+  test.AddOutput<int64_t>("Z", {1}, {3});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kTensorrtExecutionProvider, kQnnExecutionProvider});
+}
+
+TEST(ModOpTest, UInt64_fmod_precision) {
+  OpTester test("Mod", ModOp_ver28);
+  test.AddAttribute<int64_t>("fmod", 1);
+  test.AddInput<uint64_t>("X", {1}, {18446744073709551613ULL});
+  test.AddInput<uint64_t>("Y", {1}, {10});
+  test.AddOutput<uint64_t>("Z", {1}, {3});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "",
+           {kTensorrtExecutionProvider, kQnnExecutionProvider});
+}
 
 TEST(ModOpTest, Int8_mixed_sign) {
   OpTester test("Mod", ModOp_ver);
   test.AddInput<int8_t>("X", {6}, {-4, 7, 5, 4, -7, 8});
   test.AddInput<int8_t>("Y", {6}, {2, -3, 8, -2, 3, 5});
   test.AddOutput<int8_t>("Z", {6}, {0, -2, 5, 0, 2, 3});
-
-  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});  // For TensorRT running in these in INT8 quantization scales are needed, so skip it now
+  // For TensorRT running in these in INT8 quantization scales are needed, so skip it now
+  // For QNN EP, when input is not fp32/fp16/ufxp16/ufxp8/sfxp8, Mod is lowered to Cast(a - b*floor(a/b)). And Int8 is not supported by Cast, so skip it now
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kQnnExecutionProvider});
 }
 
 TEST(ModOpTest, Int8_mixed_sign_fmod) {
@@ -4009,7 +4719,10 @@ TEST(ModOpTest, Int8_mixed_sign_fmod) {
   test.AddInput<int8_t>("Y", {6}, {2, -3, 8, -2, 3, 5});
   test.AddOutput<int8_t>("Z", {6}, {0, 1, 5, 0, -1, 3});
 
-  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider});  // For TensorRT running in these in INT8 quantization scales are needed, so skip it now
+  // For TensorRT running in these in INT8 quantization scales are needed, so skip it now
+  // For QNN EP, when input is not fp32/fp16/ufxp16/ufxp8/sfxp8, Mod is lowered to Cast(a - b*floor(a/b)). And Int8 is not supported by Cast, so skip it now
+  // QNN EP doesn't support Fmod
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kQnnExecutionProvider});
 }
 
 TEST(ModOpTest, UInt8_mod) {
@@ -4027,7 +4740,8 @@ TEST(ModOpTest, Int16_mixed_sign) {
   test.AddInput<int16_t>("Y", {6}, {2, -3, 8, -2, 3, 5});
   test.AddOutput<int16_t>("Z", {6}, {0, -2, 5, 0, 2, 3});
 
-  test.Run();
+  // For QNN EP, when input is not fp32/fp16/ufxp16/ufxp8/sfxp8, Mod is lowered to Cast(a - b*floor(a/b)). And Int16 is not supported by Cast, so skip it now
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kQnnExecutionProvider});
 }
 
 TEST(ModOpTest, Int16_mixed_sign_fmod) {
@@ -4038,7 +4752,9 @@ TEST(ModOpTest, Int16_mixed_sign_fmod) {
   test.AddInput<int16_t>("Y", {6}, {2, -3, 8, -2, 3, 5});
   test.AddOutput<int16_t>("Z", {6}, {0, 1, 5, 0, -1, 3});
 
-  test.Run();
+  // QNN EP doesn't support Fmod
+  // For QNN EP, when input is not fp32, fp16, ufxp16, ufxp8, sfxp8 Mod is lowered to Cast(a - b*floor(a/b)). And Int16 is not supported by Cast, so skip it now
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kQnnExecutionProvider});
 }
 
 TEST(ModOpTest, UInt16_mod) {
@@ -4047,7 +4763,8 @@ TEST(ModOpTest, UInt16_mod) {
   test.AddInput<uint16_t>("Y", {6}, {2, 3, 8, 2, 3, 5});
   test.AddOutput<uint16_t>("Z", {6}, {0, 1, 5, 0, 1, 3});
 
-  test.Run();
+  // For QNN EP, when input is not fp32, fp16, ufxp16, ufxp8, sfxp8 Mod is lowered to Cast(a - b*floor(a/b)). And Uint16 is not supported by Cast, so skip it now
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kQnnExecutionProvider});
 }
 
 TEST(ModOpTest, Int32_mixed_sign) {
@@ -4067,7 +4784,8 @@ TEST(ModOpTest, Int32_mixed_sign_fmod) {
   test.AddInput<int32_t>("Y", {6}, {2, -3, 8, -2, 3, 5});
   test.AddOutput<int32_t>("Z", {6}, {0, 1, 5, 0, -1, 3});
 
-  test.Run();
+  // QNN EP doesn't support Fmod
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kQnnExecutionProvider});
 }
 
 TEST(ModOpTest, UInt32_mod) {
@@ -4096,7 +4814,8 @@ TEST(ModOpTest, Int64_mixed_sign_fmod) {
   test.AddInput<int64_t>("Y", {6}, {2, -3, 8, -2, 3, 5});
   test.AddOutput<int64_t>("Z", {6}, {0, 1, 5, 0, -1, 3});
 
-  test.Run();
+  // QNN EP doesn't support Fmod
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kQnnExecutionProvider});
 }
 
 TEST(ModOpTest, UInt64_mod) {
@@ -4105,7 +4824,8 @@ TEST(ModOpTest, UInt64_mod) {
   test.AddInput<uint64_t>("Y", {6}, {2, 3, 8, 2, 3, 5});
   test.AddOutput<uint64_t>("Z", {6}, {0, 1, 5, 0, 1, 3});
 
-  test.Run();
+  // For QNN EP, when input is not fp32/fp16/ufxp16/ufxp8/sfxp8, Mod is lowered to Cast(a - b*floor(a/b)). And Uint64 is not supported by Cast, so skip it now
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kQnnExecutionProvider});
 }
 
 TEST(ModOpTest, Int32_mod_bcast) {
@@ -4125,6 +4845,97 @@ TEST(ModOpTest, Int32_mod_bcast) {
 
   test.Run();
 }
+
+TEST(ModOpTest, Mod_int8_by_zero) {
+  OpTester test("Mod", ModOp_ver);
+  test.AddInput<int8_t>("X", {3}, {4, 8, 8});
+  test.AddInput<int8_t>("Y", {3}, {1, 0, 2});
+  test.AddOutput<int8_t>("Z", {3}, {0, 0, 0});
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure,
+           "Integer modulo by zero",
+           {}, nullptr, &execution_providers);
+}
+
+TEST(ModOpTest, Mod_int32_by_zero) {
+  OpTester test("Mod", ModOp_ver);
+  test.AddInput<int32_t>("X", {3}, {4, 8, 8});
+  test.AddInput<int32_t>("Y", {3}, {1, 0, 2});
+  test.AddOutput<int32_t>("Z", {3}, {0, 0, 0});
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure,
+           "Integer modulo by zero",
+           {}, nullptr, &execution_providers);
+}
+
+TEST(ModOpTest, Mod_int64_by_zero_scalar) {
+  // Scalar divisor of 0
+  OpTester test("Mod", ModOp_ver);
+  test.AddInput<int64_t>("X", {3}, {4, 8, 8});
+  test.AddInput<int64_t>("Y", {}, {0});
+  test.AddOutput<int64_t>("Z", {3}, {0, 0, 0});
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure,
+           "Integer modulo by zero",
+           {}, nullptr, &execution_providers);
+}
+
+TEST(ModOpTest, Mod_int32_by_zero_constant_initializer) {
+  // Divisor is a constant initializer — validated once at kernel creation time
+  OpTester test("Mod", ModOp_ver);
+  test.AddInput<int32_t>("X", {3}, {4, 8, 8});
+  test.AddInput<int32_t>("Y", {3}, {1, 0, 2}, true);  // is_initializer = true
+  test.AddOutput<int32_t>("Z", {3}, {0, 0, 0});
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectFailure,
+           "Integer modulo by zero",
+           {}, nullptr, &execution_providers);
+}
+
+#ifdef USE_CUDA
+TEST(ModOpTest, Mod_int64_by_zero_CUDA) {
+  if (!HasCudaEnvironment(0)) {
+    GTEST_SKIP() << "CUDA is not available";
+  }
+
+  OpTester test("Mod", ModOp_ver);
+  test.AddInput<int64_t>("X", {3}, {-3, 4, 7});
+  test.AddInput<int64_t>("Y", {3}, {0, 2, 3});
+  test.AddOutput<int64_t>("Z", {3}, {0, 0, 0});
+
+  // Disable CPU EP fallback so a failure proves the CUDA kernel (not the CPU kernel) reported the error.
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(so)
+      .Config(OpTester::ExpectResult::kExpectFailure, "Integer modulo by zero")
+      .ConfigEp(DefaultCudaExecutionProvider())
+      .RunWithConfig();
+}
+
+TEST(ModOpTest, Mod_int64_by_zero_fmod_CUDA) {
+  if (!HasCudaEnvironment(0)) {
+    GTEST_SKIP() << "CUDA is not available";
+  }
+
+  OpTester test("Mod", ModOp_ver);
+  test.AddAttribute<int64_t>("fmod", 1);
+  test.AddInput<int64_t>("X", {3}, {-3, 4, 7});
+  test.AddInput<int64_t>("Y", {3}, {0, 2, 3});
+  test.AddOutput<int64_t>("Z", {3}, {0, 0, 0});
+
+  // Disable CPU EP fallback so a failure proves the CUDA kernel (not the CPU kernel) reported the error.
+  SessionOptions so;
+  ASSERT_STATUS_OK(so.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+  test.Config(so)
+      .Config(OpTester::ExpectResult::kExpectFailure, "Integer modulo by zero")
+      .ConfigEp(DefaultCudaExecutionProvider())
+      .RunWithConfig();
+}
+#endif
 
 TEST(BitShiftOpTest, SimpleLeft) {
   OpTester test("BitShift", 11);
@@ -4214,6 +5025,181 @@ TEST(BitShiftOpTest, BroadcastXRight_Uint8) {
   test.AddInput<uint8_t>("Y", {3, 2}, {1, 2, 3, 4, 5, 6});
   test.AddOutput<uint8_t>("Z", {3, 2}, {32, 8, 8, 2, 2, 0});
   test.Run();
+}
+
+template <typename T>
+void TestSignedBitShiftOpset28() {
+  constexpr T bit_width = static_cast<T>(std::numeric_limits<std::make_unsigned_t<T>>::digits);
+
+  {
+    OpTester test("BitShift", 28);
+    test.AddAttribute("direction", "LEFT");
+    test.AddInput<T>("X", {6}, {T{-8}, T{-3}, T{1}, std::numeric_limits<T>::max(), T{-2}, T{2}});
+    test.AddInput<T>("Y", {6}, {T{1}, T{2}, T{3}, T{1}, T{-1}, bit_width});
+    test.AddOutput<T>("Z", {6}, {T{-16}, T{-12}, T{8}, T{-2}, T{0}, T{0}});
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kOpenVINOExecutionProvider});
+  }
+
+  {
+    OpTester test("BitShift", 28);
+    test.AddAttribute("direction", "RIGHT");
+    test.AddInput<T>("X", {6}, {T{-8}, T{-3}, T{1}, T{-2}, T{-2}, T{2}});
+    test.AddInput<T>("Y", {6}, {T{1}, T{2}, T{3}, T{-1}, bit_width, bit_width});
+    test.AddOutput<T>("Z", {6}, {T{-4}, T{-1}, T{0}, T{-1}, T{-1}, T{0}});
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kOpenVINOExecutionProvider});
+  }
+
+  {
+    OpTester test("BitShift", 28);
+    test.AddAttribute("direction", "RIGHT");
+    test.AddInput<T>("X", {1}, {T{-8}});
+    test.AddInput<T>("Y", {4}, {T{1}, T{2}, bit_width, T{-1}});
+    test.AddOutput<T>("Z", {4}, {T{-4}, T{-2}, T{-1}, T{-1}});
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kOpenVINOExecutionProvider});
+  }
+
+  {
+    OpTester test("BitShift", 28);
+    test.AddAttribute("direction", "LEFT");
+    test.AddInput<T>("X", {2}, {std::numeric_limits<T>::max(), T{-8}});
+    test.AddInput<T>("Y", {1}, {T{1}});
+    test.AddOutput<T>("Z", {2}, {T{-2}, T{-16}});
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kOpenVINOExecutionProvider});
+  }
+}
+
+TEST(BitShiftOpTest, SignedInt8Opset28) {
+  TestSignedBitShiftOpset28<int8_t>();
+}
+
+TEST(BitShiftOpTest, SignedInt16Opset28) {
+  TestSignedBitShiftOpset28<int16_t>();
+}
+
+TEST(BitShiftOpTest, SignedInt32Opset28) {
+  TestSignedBitShiftOpset28<int32_t>();
+}
+
+TEST(BitShiftOpTest, SignedInt64Opset28) {
+  TestSignedBitShiftOpset28<int64_t>();
+}
+
+template <typename T>
+void TestBitShiftOpset28ProviderFallback(const std::vector<T>& x, const std::vector<T>& y,
+                                         const std::vector<T>& expected) {
+  const std::vector<int64_t> shape{static_cast<int64_t>(x.size())};
+  OpTester test("BitShift", 28);
+  test.AddAttribute("direction", "RIGHT");
+  test.AddInput<T>("X", shape, x);
+  test.AddInput<T>("Y", shape, y);
+  test.AddOutput<T>("Z", shape, expected);
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+  auto provider = DefaultOpenVINOExecutionProvider();
+  if (!provider) {
+    return;
+  }
+
+  auto& model = test.BuildModel();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  std::string model_data;
+  ASSERT_TRUE(model.ToProto().SerializeToString(&model_data));
+  EPVerificationParams params;
+  params.ep_node_assignment = ExpectedEPNodeAssignment::None;
+  RunAndVerifyOutputsWithEP(
+      AsByteSpan(model_data.data(), model_data.size()), CurrentTestName(), std::move(provider),
+      {{"X", CreateInputOrtValueOnCPU<T>(shape, x)}, {"Y", CreateInputOrtValueOnCPU<T>(shape, y)}},
+      params);
+}
+
+TEST(BitShiftOpTest, Opset28ProviderFallback) {
+  TestBitShiftOpset28ProviderFallback<int32_t>({-8, -3, -2, -2}, {1, 2, -1, 32}, {-4, -1, -1, -1});
+  TestBitShiftOpset28ProviderFallback<uint32_t>({8, 255, 1, 42}, {1, 32, 33, 64}, {4, 0, 0, 0});
+}
+
+template <typename T>
+void TestUnsignedBitShiftRegistration(int opset) {
+  OpTester test("BitShift", opset);
+  test.AddAttribute("direction", "LEFT");
+  test.AddInput<T>("X", {2}, {T{1}, T{3}});
+  test.AddInput<T>("Y", {2}, {T{1}, T{2}});
+  test.AddOutput<T>("Z", {2}, {T{2}, T{12}});
+  test.Run();
+}
+
+TEST(BitShiftOpTest, Uint16Opset11) {
+  TestUnsignedBitShiftRegistration<uint16_t>(11);
+}
+
+TEST(BitShiftOpTest, UnsignedTypesOpset28) {
+  TestUnsignedBitShiftRegistration<uint8_t>(28);
+  TestUnsignedBitShiftRegistration<uint16_t>(28);
+  TestUnsignedBitShiftRegistration<uint32_t>(28);
+  TestUnsignedBitShiftRegistration<uint64_t>(28);
+}
+
+TEST(BitShiftOpTest, RightShiftByBitWidth_Uint64Opset28) {
+  OpTester test("BitShift", 28);
+  test.AddAttribute("direction", "RIGHT");
+  test.AddInput<uint64_t>("X", {4}, {1000, 255, 1, 42});
+  test.AddInput<uint64_t>("Y", {4}, {64, 64, 64, 64});
+  test.AddOutput<uint64_t>("Z", {4}, {0, 0, 0, 0});
+  test.Run();
+}
+
+// Test that shift amounts >= bit width produce 0 (not undefined behavior).
+// DirectML EP has the same hardware-level shift masking behavior, so skip these tests for DML.
+TEST(BitShiftOpTest, RightShiftByBitWidth_Uint64) {
+  OpTester test("BitShift", 11);
+  test.AddAttribute("direction", "RIGHT");
+  test.AddInput<uint64_t>("X", {4}, {1000, 255, 1, 42});
+  test.AddInput<uint64_t>("Y", {4}, {64, 64, 64, 64});
+  test.AddOutput<uint64_t>("Z", {4}, {0, 0, 0, 0});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kDmlExecutionProvider});
+}
+
+TEST(BitShiftOpTest, LeftShiftByBitWidth_Uint64) {
+  OpTester test("BitShift", 11);
+  test.AddAttribute("direction", "LEFT");
+  test.AddInput<uint64_t>("X", {4}, {1000, 255, 1, 42});
+  test.AddInput<uint64_t>("Y", {4}, {64, 64, 64, 64});
+  test.AddOutput<uint64_t>("Z", {4}, {0, 0, 0, 0});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kDmlExecutionProvider});
+}
+
+TEST(BitShiftOpTest, RightShiftByBitWidth_Uint32) {
+  OpTester test("BitShift", 11);
+  test.AddAttribute("direction", "RIGHT");
+  test.AddInput<uint32_t>("X", {3}, {16, 4, 1});
+  test.AddInput<uint32_t>("Y", {3}, {32, 32, 32});
+  test.AddOutput<uint32_t>("Z", {3}, {0, 0, 0});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kDmlExecutionProvider});
+}
+
+TEST(BitShiftOpTest, RightShiftByMoreThanBitWidth_Uint64) {
+  OpTester test("BitShift", 11);
+  test.AddAttribute("direction", "RIGHT");
+  test.AddInput<uint64_t>("X", {2}, {1000, 42});
+  test.AddInput<uint64_t>("Y", {2}, {65, 128});
+  test.AddOutput<uint64_t>("Z", {2}, {0, 0});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kDmlExecutionProvider});
+}
+
+TEST(BitShiftOpTest, ScalarRightShiftByBitWidth_Uint64) {
+  OpTester test("BitShift", 11);
+  test.AddAttribute("direction", "RIGHT");
+  test.AddInput<uint64_t>("X", {1}, {1000});
+  test.AddInput<uint64_t>("Y", {3}, {64, 65, 128});
+  test.AddOutput<uint64_t>("Z", {3}, {0, 0, 0});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kDmlExecutionProvider});
+}
+
+TEST(BitShiftOpTest, ScalarLeftShiftByBitWidth_Uint64) {
+  OpTester test("BitShift", 11);
+  test.AddAttribute("direction", "LEFT");
+  test.AddInput<uint64_t>("X", {3}, {1000, 255, 42});
+  test.AddInput<uint64_t>("Y", {1}, {64});
+  test.AddOutput<uint64_t>("Z", {3}, {0, 0, 0});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kDmlExecutionProvider});
 }
 
 TEST(MathOpTest, BitwiseAnd) {
@@ -4447,6 +5433,79 @@ TEST(MathOpTest, BitwiseXor_multidirectional_broadcastBA) {
   test.Run();
 }
 
+#ifdef USE_CUDA
+template <typename T>
+class CudaBitwiseXorTest : public ::testing::Test {};
+
+using BitwiseXorIntegerTypes = ::testing::Types<int8_t, uint8_t, int16_t, uint16_t,
+                                                int32_t, uint32_t, int64_t, uint64_t>;
+TYPED_TEST_SUITE(CudaBitwiseXorTest, BitwiseXorIntegerTypes);
+
+template <typename T>
+void RunCudaBitwiseXor(const std::vector<int64_t>& lhs_shape, const std::vector<T>& lhs,
+                       const std::vector<int64_t>& rhs_shape, const std::vector<T>& rhs,
+                       const std::vector<int64_t>& output_shape, const std::vector<T>& expected) {
+  for (int opset : {18, 24}) {
+    auto cuda_ep = DefaultCudaExecutionProvider();
+    if (!cuda_ep) {
+      GTEST_SKIP() << "CUDA EP is unavailable";
+    }
+    OpTester test("BitwiseXor", opset);
+    test.AddInput<T>("A", lhs_shape, lhs);
+    test.AddInput<T>("B", rhs_shape, rhs);
+    test.AddOutput<T>("C", output_shape, expected);
+    SessionOptions options;
+    // A correct CPU fallback must not hide a missing CUDA registration.
+    ASSERT_STATUS_OK(options.config_options.AddConfigEntry(kOrtSessionOptionsDisableCPUEPFallback, "1"));
+    test.Config(options).ConfigEp(std::move(cuda_ep)).RunWithConfig();
+  }
+}
+
+TYPED_TEST(CudaBitwiseXorTest, IntegerBoundaries) {
+  using T = TypeParam;
+  const T low = std::numeric_limits<T>::min();
+  const T high = std::numeric_limits<T>::max();
+  const T all_bits = static_cast<T>(~T{0});
+  RunCudaBitwiseXor<T>({7}, {low, high, all_bits, low, high, T{0}, T{1}},
+                       {7}, {high, high, T{0}, low, T{0}, all_bits, all_bits},
+                       {7}, {all_bits, T{0}, all_bits, T{0}, high, all_bits, static_cast<T>(all_bits ^ T{1})});
+}
+
+TYPED_TEST(CudaBitwiseXorTest, ScalarBroadcastAndTail) {
+  using T = TypeParam;
+  std::vector<T> input(259);
+  std::vector<T> expected(259);
+  const T mask = std::numeric_limits<T>::max();
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<T>(i % 127);
+    expected[i] = static_cast<T>(input[i] ^ mask);
+  }
+  RunCudaBitwiseXor<T>({}, {mask}, {259}, input, {259}, expected);
+  RunCudaBitwiseXor<T>({259}, input, {}, {mask}, {259}, expected);
+  RunCudaBitwiseXor<T>({}, {T{7}}, {}, {T{3}}, {}, {T{4}});
+}
+
+TYPED_TEST(CudaBitwiseXorTest, MultidirectionalBroadcast) {
+  using T = TypeParam;
+  RunCudaBitwiseXor<T>({2, 1, 2}, {10, 11, 12, 13}, {1, 3, 1}, {15, 7, 3},
+                       {2, 3, 2}, {5, 4, 13, 12, 9, 8, 3, 2, 11, 10, 15, 14});
+  RunCudaBitwiseXor<T>({1, 3, 1}, {15, 7, 3}, {2, 1, 2}, {10, 11, 12, 13},
+                       {2, 3, 2}, {5, 4, 13, 12, 9, 8, 3, 2, 11, 10, 15, 14});
+}
+
+TYPED_TEST(CudaBitwiseXorTest, EmptyBroadcast) {
+  using T = TypeParam;
+  RunCudaBitwiseXor<T>({0, 3}, {}, {1, 3}, {1, 2, 3}, {0, 3}, {});
+  RunCudaBitwiseXor<T>({}, {T{1}}, {2, 0, 3}, {}, {2, 0, 3}, {});
+}
+
+TEST(MathOpTest, BitwiseXor_CUDA_Int64RngState) {
+  const std::vector<int64_t> state{0, 1, 2047, 2048, 2049, 1073741824, 2147483647};
+  RunCudaBitwiseXor<int64_t>({7}, state, {7}, {0, 0, 0, 1, 1, 524288, 1048575},
+                             {7}, {0, 1, 2047, 2049, 2048, 1074266112, 2146435072});
+}
+#endif
+
 TEST(MathOpTest, BitwiseNot) {
   OpTester test("BitwiseNot", 18);
   std::vector<int64_t> dims{3};
@@ -4477,6 +5536,171 @@ TEST(MathOpTest, BitwiseNot_uint8) {
   test.AddInput<uint8_t>("X", dims, {1, 4, 5, 3});
   test.AddOutput<uint8_t>("Y", dims, {254, 251, 250, 252});
   test.Run();
+}
+
+// EP-agnostic int64 coverage for Sub/Equal/Add. These run on every capable EP (including WebGPU,
+// for which the test harness enables int64). The shapes are chosen to exercise WebGPU's int64
+// shader paths (element-wise, broadcast, size divisible by 4, scalar operands); values stay within
+// the int32 range so 32-bit-lane int64 implementations (e.g. WebGPU) stay correct.
+TEST(MathOpTest, Sub_Int64) {
+  OpTester test("Sub", 14);
+  test.AddInput<int64_t>("A", {4}, {10, 5, -3, 0});
+  test.AddInput<int64_t>("B", {4}, {3, 5, 1, -7});
+  test.AddOutput<int64_t>("C", {4}, {7, 0, -4, 7});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// INT64 Sub with broadcast: A [1,3] broadcasts against B [2,3] -> output [2,3].
+TEST(MathOpTest, Sub_Int64_broadcast) {
+  OpTester test("Sub", 14);
+  test.AddInput<int64_t>("A", {1, 3}, {10, 20, 30});
+  test.AddInput<int64_t>("B", {2, 3}, {1, 2, 3, 4, 5, 6});
+  test.AddOutput<int64_t>("C", {2, 3}, {9, 18, 27, 6, 15, 24});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Size divisible by 4: catches future vec4 optimizations that might break INT64.
+TEST(MathOpTest, Sub_Int64_size_div4) {
+  OpTester test("Sub", 14);
+  test.AddInput<int64_t>("A", {8}, {10, 20, 30, 40, 50, 60, 70, 80});
+  test.AddInput<int64_t>("B", {8}, {1, 2, 3, 4, 5, 6, 7, 8});
+  test.AddOutput<int64_t>("C", {8}, {9, 18, 27, 36, 45, 54, 63, 72});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Scalar LHS: exercises is_lhs_scalar_ path for INT64 Sub.
+TEST(MathOpTest, Sub_Int64_lhs_scalar) {
+  OpTester test("Sub", 14);
+  test.AddInput<int64_t>("A", {1}, {100});
+  test.AddInput<int64_t>("B", {5}, {1, 2, 3, 4, 5});
+  test.AddOutput<int64_t>("C", {5}, {99, 98, 97, 96, 95});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Scalar RHS: exercises is_rhs_scalar_ path for INT64 Sub.
+TEST(MathOpTest, Sub_Int64_rhs_scalar) {
+  OpTester test("Sub", 14);
+  test.AddInput<int64_t>("A", {5}, {10, 20, 30, 40, 50});
+  test.AddInput<int64_t>("B", {1}, {7});
+  test.AddOutput<int64_t>("C", {5}, {3, 13, 23, 33, 43});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Shape broadcast, size divisible by 4: A [1,4] broadcasts against B [2,4] -> output [2,4].
+TEST(MathOpTest, Sub_Int64_broadcast_size_div4) {
+  OpTester test("Sub", 14);
+  test.AddInput<int64_t>("A", {1, 4}, {10, 20, 30, 40});
+  test.AddInput<int64_t>("B", {2, 4}, {1, 2, 3, 4, 5, 6, 7, 8});
+  test.AddOutput<int64_t>("C", {2, 4}, {9, 18, 27, 36, 5, 14, 23, 32});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(MathOpTest, Equal_Int64) {
+  OpTester test("Equal", 13);
+  test.AddInput<int64_t>("A", {5}, {1, 0, -1, -1, 3});
+  test.AddInput<int64_t>("B", {5}, {1, 1, 2, -1, 3});
+  test.AddOutput<bool>("C", {5}, {true, false, false, true, true});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Size divisible by 4: exercises the packed-bool path without tail padding.
+TEST(MathOpTest, Equal_Int64_size_div4) {
+  OpTester test("Equal", 13);
+  test.AddInput<int64_t>("A", {8}, {1, 2, 3, 4, 5, 6, 7, 8});
+  test.AddInput<int64_t>("B", {8}, {1, 0, 3, 0, 5, 0, 7, 0});
+  test.AddOutput<bool>("C", {8}, {true, false, true, false, true, false, true, false});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Scalar LHS: lhs is a scalar, rhs is a vector; exercises is_lhs_scalar_ path.
+TEST(MathOpTest, Equal_Int64_lhs_scalar) {
+  OpTester test("Equal", 13);
+  test.AddInput<int64_t>("A", {1}, {3});
+  test.AddInput<int64_t>("B", {5}, {1, 2, 3, 4, 3});
+  test.AddOutput<bool>("C", {5}, {false, false, true, false, true});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Scalar RHS: rhs is a scalar, lhs is a vector; exercises is_rhs_scalar_ path.
+TEST(MathOpTest, Equal_Int64_rhs_scalar) {
+  OpTester test("Equal", 13);
+  test.AddInput<int64_t>("A", {5}, {1, 2, 3, 4, 3});
+  test.AddInput<int64_t>("B", {1}, {3});
+  test.AddOutput<bool>("C", {5}, {false, false, true, false, true});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Shape broadcast, size not divisible by 4: A [1,3] broadcasts against B [2,3] -> output [2,3].
+// Exercises the INT64 broadcast path with tail padding in the packed-bool output.
+TEST(MathOpTest, Equal_Int64_broadcast) {
+  OpTester test("Equal", 13);
+  test.AddInput<int64_t>("A", {1, 3}, {1, 2, 3});
+  test.AddInput<int64_t>("B", {2, 3}, {1, 0, 3, 1, 2, 3});
+  test.AddOutput<bool>("C", {2, 3}, {true, false, true, true, true, true});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Shape broadcast, size divisible by 4: A [1,4] broadcasts against B [2,4] -> output [2,4].
+// Exercises the INT64 broadcast path without tail padding.
+TEST(MathOpTest, Equal_Int64_broadcast_size_div4) {
+  OpTester test("Equal", 13);
+  test.AddInput<int64_t>("A", {1, 4}, {1, 2, 3, 4});
+  test.AddInput<int64_t>("B", {2, 4}, {1, 0, 3, 0, 1, 2, 3, 4});
+  test.AddOutput<bool>("C", {2, 4}, {true, false, true, false, true, true, true, true});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+TEST(MathOpTest, Add_Int64) {
+  OpTester test("Add", 14);
+  test.AddInput<int64_t>("A", {4}, {10, 5, -3, 0});
+  test.AddInput<int64_t>("B", {4}, {3, 5, 1, -7});
+  test.AddOutput<int64_t>("C", {4}, {13, 10, -2, -7});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// INT64 Add with broadcast: A [1,3] broadcasts against B [2,3] -> output [2,3].
+TEST(MathOpTest, Add_Int64_broadcast) {
+  OpTester test("Add", 14);
+  test.AddInput<int64_t>("A", {1, 3}, {10, 20, 30});
+  test.AddInput<int64_t>("B", {2, 3}, {1, 2, 3, 4, 5, 6});
+  test.AddOutput<int64_t>("C", {2, 3}, {11, 22, 33, 14, 25, 36});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Size divisible by 4: catches future vec4 optimizations that might break INT64.
+TEST(MathOpTest, Add_Int64_size_div4) {
+  OpTester test("Add", 14);
+  test.AddInput<int64_t>("A", {8}, {10, 20, 30, 40, 50, 60, 70, 80});
+  test.AddInput<int64_t>("B", {8}, {1, 2, 3, 4, 5, 6, 7, 8});
+  test.AddOutput<int64_t>("C", {8}, {11, 22, 33, 44, 55, 66, 77, 88});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Scalar LHS: exercises is_lhs_scalar_ path for INT64 Add.
+TEST(MathOpTest, Add_Int64_lhs_scalar) {
+  OpTester test("Add", 14);
+  test.AddInput<int64_t>("A", {1}, {100});
+  test.AddInput<int64_t>("B", {5}, {1, 2, 3, 4, 5});
+  test.AddOutput<int64_t>("C", {5}, {101, 102, 103, 104, 105});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Scalar RHS: exercises is_rhs_scalar_ path for INT64 Add.
+TEST(MathOpTest, Add_Int64_rhs_scalar) {
+  OpTester test("Add", 14);
+  test.AddInput<int64_t>("A", {5}, {10, 20, 30, 40, 50});
+  test.AddInput<int64_t>("B", {1}, {7});
+  test.AddOutput<int64_t>("C", {5}, {17, 27, 37, 47, 57});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
+}
+
+// Shape broadcast, size divisible by 4: A [1,4] broadcasts against B [2,4] -> output [2,4].
+TEST(MathOpTest, Add_Int64_broadcast_size_div4) {
+  OpTester test("Add", 14);
+  test.AddInput<int64_t>("A", {1, 4}, {10, 20, 30, 40});
+  test.AddInput<int64_t>("B", {2, 4}, {1, 2, 3, 4, 5, 6, 7, 8});
+  test.AddOutput<int64_t>("C", {2, 4}, {11, 22, 33, 44, 15, 26, 37, 48});
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kTensorrtExecutionProvider, kOpenVINOExecutionProvider});
 }
 
 }  // namespace test

@@ -125,7 +125,8 @@ with contextlib.suppress(Exception):
 # assign them new values. Importing them directly do not propagate changes.
 ################################################################################
 ONNX_OPSET_VERSION = 17
-MINIMUM_RUNTIME_PYTORCH_VERSION_STR = "1.8.1"
+# Native DLPack bool interchange requires PyTorch 2.2.
+MINIMUM_RUNTIME_PYTORCH_VERSION_STR = "2.2.0"
 ORTMODULE_TORCH_CPP_DIR = os.path.join(os.path.dirname(__file__), "torch_cpp_extensions")
 _FALLBACK_INIT_EXCEPTION = None
 ORTMODULE_FALLBACK_POLICY = (
@@ -138,7 +139,6 @@ ORTMODULE_FALLBACK_RETRY = False
 ORTMODULE_IS_DETERMINISTIC = torch.are_deterministic_algorithms_enabled()
 
 ONNXRUNTIME_CUDA_VERSION = ort_info.cuda_version if hasattr(ort_info, "cuda_version") else None
-ONNXRUNTIME_ROCM_VERSION = ort_info.rocm_version if hasattr(ort_info, "rocm_version") else None
 
 # The first value indicates whether the code is in ONNX export context.
 # The export context here include the full export process, including prepare export input/output information,

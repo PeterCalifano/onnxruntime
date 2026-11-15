@@ -948,6 +948,121 @@ std::unique_ptr<std::set<BrokenTest>> GetBrokenTests(const std::string& provider
       {"slice_neg_steps",
        "Type parameter (Tind) bound to different types (tensor(int64) and tensor(int32) in node ()."},
       {"cast_BFLOAT16_to_FLOAT", "Unexpected input data type"},
+      {"cast_FLOAT16_to_INT4", "Skipped until onnxruntime/cmake/external/onnx points to onnx 1.19 which should include @onnx/onnx/pull/7074"},
+      {"cast_FLOAT16_to_UINT4", "Skipped until onnxruntime/cmake/external/onnx points to onnx 1.19 which should include @onnx/onnx/pull/7074"},
+      {"cast_FLOAT_to_INT4", "Skipped until onnxruntime/cmake/external/onnx points to onnx 1.19 which should include @onnx/onnx/pull/7074"},
+      {"cast_FLOAT_to_UINT4", "Skipped until onnxruntime/cmake/external/onnx points to onnx 1.19 which should include @onnx/onnx/pull/7074"},
+      {"cast_INT4_to_FLOAT", "Skipped until onnxruntime/cmake/external/onnx points to onnx 1.19 which should include @onnx/onnx/pull/7074"},
+      {"cast_INT4_to_FLOAT16", "Skipped until onnxruntime/cmake/external/onnx points to onnx 1.19 which should include @onnx/onnx/pull/7074"},
+      {"cast_INT4_to_INT8", "Skipped until onnxruntime/cmake/external/onnx points to onnx 1.19 which should include @onnx/onnx/pull/7074"},
+      {"cast_UINT4_to_FLOAT", "Skipped until onnxruntime/cmake/external/onnx points to onnx 1.19 which should include @onnx/onnx/pull/7074"},
+      {"cast_UINT4_to_FLOAT16", "Skipped until onnxruntime/cmake/external/onnx points to onnx 1.19 which should include @onnx/onnx/pull/7074"},
+      {"cast_UINT4_to_UINT8", "Skipped until onnxruntime/cmake/external/onnx points to onnx 1.19 which should include @onnx/onnx/pull/7074"},
+      {"reduce_max_empty_set_bool",
+       "ReduceMax does not support bool; mirrors onnx_backend_test_series_filters.jsonc global exclusion"},
+      // onnx#7959: the materialized node corpus now runs on the CPU EP via the
+      // onnx_test_node_materialized ctest (previously the C++ node runner was QNN-only). ORT has
+      // no per-channel-quantization ConvInteger support on any EP -- the CPU kernel throws and
+      // CUDA has no ConvInteger kernel at all -- so skip it globally here, mirroring the
+      // provider-agnostic exclusion in onnx_backend_test_series_filters.jsonc.
+      {"convinteger_with_padding", "ORT does not support per-channel quantization for ConvInteger (onnx#7959; mirrors onnx_backend_test_series_filters.jsonc global exclusion)"},
+      // onnx#7959 (same CPU-materialized-node-runner exposure as convinteger above): the ORT DFT
+      // rfft/irfft outputs are numerically near-correct but a few near-zero elements exceed the
+      // runner's tight ~1e-5 absolute tolerance (platform-dependent FFT roundoff: passes on Windows
+      // CPU, fails on Linux CPU by <=~1.6e-4). This mirrors the pre-existing GLOBAL exclusion of
+      // these same 4 tests in onnx_backend_test_series_filters.jsonc ("current_failing_tests"), so
+      // the C++ materialized runner stays at parity with the python conformance suite's pass set.
+      {"dft_irfft", "DFT rfft/irfft near-zero elements exceed the tight abs tolerance (onnx#7959; parity with onnx_backend_test_series_filters.jsonc global exclusion)"},
+      {"dft_irfft_opset19", "DFT rfft/irfft near-zero elements exceed the tight abs tolerance (onnx#7959; parity with onnx_backend_test_series_filters.jsonc global exclusion)"},
+      {"dft_rfft", "DFT rfft/irfft near-zero elements exceed the tight abs tolerance (onnx#7959; parity with onnx_backend_test_series_filters.jsonc global exclusion)"},
+      {"dft_rfft_opset19", "DFT rfft/irfft near-zero elements exceed the tight abs tolerance (onnx#7959; parity with onnx_backend_test_series_filters.jsonc global exclusion)"},
+      // Spec-leading: PR #28379 fixed CPU Attention to match the corrected
+      // scale -> softcap -> bias/mask -> softmax ordering established by
+      // onnx/onnx#7867 (softcap before mask) and onnx/onnx#7913
+      // (qk_matmul_output_mode values 1<->2 swap). The bundled
+      // cmake/external/onnx is v1.21.0, which predates both PRs. The fixtures
+      // below were regenerated upstream to match the new semantics; our impl
+      // now produces the new-spec output, which disagrees with the still-old
+      // fixtures shipped in v1.21.0. Skip until cmake/external/onnx is bumped
+      // to >= v1.22.
+      // TODO(onnx-v1.22): remove this block when cmake/external/onnx is bumped to v1.22+ which includes ONNX PRs #7867 + #7913.
+      {"attention_3d_with_past_and_present_qk_matmul_softcap",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7867)"},
+      {"attention_3d_with_past_and_present_qk_matmul_softcap_expanded",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7867)"},
+      {"attention_4d_with_qk_matmul_softcap",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7867)"},
+      {"attention_4d_with_qk_matmul_softcap_expanded",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7867)"},
+      {"attention_3d_with_past_and_present_qk_matmul_bias",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_3d_with_past_and_present_qk_matmul_bias_expanded",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_4d_with_qk_matmul_bias",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_4d_with_qk_matmul_bias_expanded",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_4d_with_past_and_present_qk_matmul_bias",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_4d_with_past_and_present_qk_matmul_bias_expanded",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_4d_with_past_and_present_qk_matmul_bias_3d_mask",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_expanded",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal_expanded",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_4d_with_past_and_present_qk_matmul_bias_4d_mask",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_4d_with_past_and_present_qk_matmul_bias_4d_mask_expanded",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_4d_with_past_and_present_qk_matmul_bias_4d_mask_causal",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      {"attention_4d_with_past_and_present_qk_matmul_bias_4d_mask_causal_expanded",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7913)"},
+      // Pre-#7867 fixture: the bundled v1.21.0 mask4d_padded_kv fixture was
+      // generated with the old softcap/mask ordering; our impl now produces
+      // the post-#7867 output. Will be re-enabled when cmake/external/onnx
+      // is bumped to >= v1.22.
+      {"attention_4d_diff_heads_mask4d_padded_kv",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7867)"},
+      {"attention_4d_diff_heads_mask4d_padded_kv_expanded",
+       "Skipped until cmake/external/onnx >= v1.22 (includes onnx/onnx#7867)"},
+      // #28904: preemptive skip for the onnx#8068 Attention tests (bottom-right
+      // is_causal + nonpad_kv_seqlen, and composed is_causal+attn_mask
+      // fully-masked-row->0). The bundled cmake/external/onnx is v1.21.0 and does
+      // not yet contain these tests, so these entries are no-ops today; they
+      // prevent the new tests from failing the C++ onnx_test_runner the moment the
+      // onnx pin is bumped to a release including #8068, before the CPU/CUDA
+      // kernels land. This mirrors the jsonc filter block in
+      // onnx_backend_test_series_filters.jsonc (the Python series uses the jsonc;
+      // this C++ runner uses GetBrokenTests()). De-skip per path as each kernel
+      // lands, and remove entirely once the onnx pin includes #8068.
+      // TODO(#28904): remove this block when the CPU/CUDA kernels land and cmake/external/onnx is bumped to a release containing onnx/onnx#8068.
+      {"attention_4d_gqa_causal_nonpad_decode",
+       "Skipped until #28904 kernels land and cmake/external/onnx includes onnx/onnx#8068"},
+      {"attention_4d_gqa_causal_nonpad_decode_expanded",
+       "Skipped until #28904 kernels land and cmake/external/onnx includes onnx/onnx#8068"},
+      {"attention_4d_gqa_causal_nonpad_decode_fp16",
+       "Skipped until #28904 kernels land and cmake/external/onnx includes onnx/onnx#8068"},
+      {"attention_4d_gqa_causal_nonpad_decode_fp16_expanded",
+       "Skipped until #28904 kernels land and cmake/external/onnx includes onnx/onnx#8068"},
+      {"attention_4d_causal_nonpad_continued_prefill",
+       "Skipped until #28904 kernels land and cmake/external/onnx includes onnx/onnx#8068"},
+      {"attention_4d_causal_nonpad_continued_prefill_expanded",
+       "Skipped until #28904 kernels land and cmake/external/onnx includes onnx/onnx#8068"},
+      {"attention_causal_boolmask_nan_robustness",
+       "Skipped until #28904 kernels land and cmake/external/onnx includes onnx/onnx#8068"},
+      {"attention_causal_boolmask_nan_robustness_expanded",
+       "Skipped until #28904 kernels land and cmake/external/onnx includes onnx/onnx#8068"},
+      {"attention_23_boolmask_fullymasked_row_nan_robustness",
+       "Skipped until #28904 kernels land and cmake/external/onnx includes onnx/onnx#8068"},
+      {"attention_23_boolmask_fullymasked_row_nan_robustness_expanded",
+       "Skipped until #28904 kernels land and cmake/external/onnx includes onnx/onnx#8068"},
+      // NOTE: the #8068 mode-3 qk_matmul_output skips are CUDA-only (CPU implements mode 3 and
+      // would pass) — they live in the `provider_name == "cuda"` block below, not here. See #28994.
       {"loop13_seq", "Creation of empty sequences is currently not supported in the test runner"},
       {"sequence_insert_at_front", "shape mismatch, expect {4} got {3}"},
       {"cast_FLOAT_to_BFLOAT16", "expect uint16 got bfloat16"},
@@ -978,8 +1093,6 @@ std::unique_ptr<std::set<BrokenTest>> GetBrokenTests(const std::string& provider
       {"resize_upsample_sizes_nearest_ceil_half_pixel", "Bad onnx test output. Needs test fix."},
       {"resize_upsample_sizes_nearest_floor_align_corners", "Bad onnx test output. Needs test fix."},
       {"resize_upsample_sizes_nearest_round_prefer_ceil_asymmetric", "Bad onnx test output. Needs test fix."},
-      {"bitshift_right_uint16", "BitShift(11) uint16 support not enabled currently"},
-      {"bitshift_left_uint16", "BitShift(11) uint16 support not enabled currently"},
       {"maxunpool_export_with_output_shape",
        "Invalid output in ONNX test. See https://github.com/onnx/onnx/issues/2398"},
       {"cntk_simple_seg", "Bad onnx test output caused by wrong SAME_UPPER/SAME_LOWER for ConvTranspose"},
@@ -1120,6 +1233,25 @@ std::unique_ptr<std::set<BrokenTest>> GetBrokenTests(const std::string& provider
 #else
     broken_tests->insert({"bidaf", "this test should be recovered when multi-gpu pipeline deprecates NV12", {"opset9"}});
 #endif
+    // #28994: preemptive skip for the #8068 mode-3 qk_matmul_output conformance tests. CUDA returns
+    // NOT_IMPLEMENTED for qk_matmul_output modes beyond kQK (cuda/llm/attention.cc:1477), so these
+    // hard-fail the moment the onnx pin is bumped past onnx/onnx#8068. CPU IMPLEMENTS mode 3 and
+    // passes, so these are scoped to CUDA only (not the provider-agnostic block above) to preserve
+    // CPU mode-3 conformance. The bundled cmake/external/onnx is v1.21.0 and does not yet contain
+    // these tests, so the entries are no-ops today. Exact names sourced from the onnx#8068 generated
+    // corpus. De-skip when mode>kQK is supported in Attention-cuda (#27712). See #28994 Section A.
+    broken_tests->insert({"attention_23_fullymasked_qk_matmul_output_mode3_zero",
+                          "CUDA NOT_IMPLEMENTED for qk_matmul_output mode>kQK; skip until onnx#8068 pin + #27712 (#28994)"});
+    broken_tests->insert({"attention_23_fullymasked_qk_matmul_output_mode3_zero_expanded",
+                          "CUDA NOT_IMPLEMENTED for qk_matmul_output mode>kQK; skip until onnx#8068 pin + #27712 (#28994)"});
+    broken_tests->insert({"attention_24_fullymasked_qk_matmul_output_mode3_zero",
+                          "CUDA NOT_IMPLEMENTED for qk_matmul_output mode>kQK; skip until onnx#8068 pin + #27712 (#28994)"});
+    broken_tests->insert({"attention_24_fullymasked_qk_matmul_output_mode3_zero_expanded",
+                          "CUDA NOT_IMPLEMENTED for qk_matmul_output mode>kQK; skip until onnx#8068 pin + #27712 (#28994)"});
+    broken_tests->insert({"attention_24_qk_matmul_output_mode3_softmax_precision",
+                          "CUDA NOT_IMPLEMENTED for qk_matmul_output mode>kQK; skip until onnx#8068 pin + #27712 (#28994)"});
+    broken_tests->insert({"attention_24_qk_matmul_output_mode3_softmax_precision_expanded",
+                          "CUDA NOT_IMPLEMENTED for qk_matmul_output mode>kQK; skip until onnx#8068 pin + #27712 (#28994)"});
   }
 
   if (provider_name == "nnapi") {
@@ -1396,12 +1528,11 @@ std::unique_ptr<std::set<BrokenTest>> GetBrokenTests(const std::string& provider
     broken_tests->insert({"resize_downsample_scales_linear", "result differs"});
     broken_tests->insert({"gridsample_volumetric_nearest_align_corners_0", "unknown version"});
     broken_tests->insert({"gridsample_volumetric_nearest_align_corners_1", "unknown version"});
-    broken_tests->insert({"rotary_embedding", "unknown version"});
-    broken_tests->insert({"rotary_embedding_no_position_ids", "unknown version"});
-    broken_tests->insert({"rotary_embedding_interleaved", "unknown version"});
     broken_tests->insert({"rotary_embedding_no_position_ids_expanded", "unknown version"});
-    broken_tests->insert({"rotary_embedding_no_position_ids_interleaved", "unknown version"});
     broken_tests->insert({"rotary_embedding_no_position_ids_interleaved_expanded", "unknown version"});
+    broken_tests->insert({"rotary_embedding_no_position_ids_rotary_dim", "unknown version"});
+    broken_tests->insert({"rotary_embedding_with_interleaved_rotary_dim", "unknown version"});
+    broken_tests->insert({"rotary_embedding_with_rotary_dim", "unknown version"});
     // Fails since QNN SDK 2.17.0:
     // expected 7.70947 (40f6b3f3), got 7.84096 (40fae920), diff: 0.131491, tol=0.00870947 idx=419. 100 of 1715 differ
     broken_tests->insert({"facedetection_op8_qdq", "result differs"});
@@ -1410,7 +1541,6 @@ std::unique_ptr<std::set<BrokenTest>> GetBrokenTests(const std::string& provider
     broken_tests->insert({"gemm_default_vector_bias", "result differs with 2.34"});
     // expected 0.0505495 (3d4f0d00), got 0.0506369 (3d4f68ae), diff: 8.74326e-05, tol=6.05495e-05 idx=448
     broken_tests->insert({"mobilenetv2-1.0", "result differs with 2.34"});
-    broken_tests->insert({"facedetection_op8", "segfault with CPU backend, will be fixed by QNN 2.36"});
 
     // These next 3 Resize tests fail on CPU backend with QNN SDK 2.22.0 due to inaccuracy.
     // output=Y:expected 1 (3f800000), got 3 (40400000), diff: 2, tol=0.002 idx=24. 8 of 56 differ
@@ -1424,8 +1554,40 @@ std::unique_ptr<std::set<BrokenTest>> GetBrokenTests(const std::string& provider
     // Fails with QNN 2.31 on Windows x64 for CPU
     broken_tests->insert({"gelu_tanh_2", "y:expected -0.0131778 (bc57e7d5), got -0.0136333 (bc5f5e38), diff: 0.000455472, tol=2.31778e-05."});
     broken_tests->insert({"averagepool_2d_ceil", "result differs. expected 13.5 (41580000), got 0 (0)"});
-    // Fails with QNN 2.32
-    broken_tests->insert({"resize_upsample_scales_linear", "expected 1 (3f800000), got 0.25 (3e800000)"});
+    broken_tests->insert({"scatter_elements_with_negative_indices", "unknown version"});
+    // Fails since ONNX==1.19.0
+    broken_tests->insert({"l2normalization_axis_0", "unknown version"});
+    broken_tests->insert({"attention_3d_gqa", "unknown version"});
+    broken_tests->insert({"attention_3d_gqa_attn_mask", "unknown version"});
+    broken_tests->insert({"attention_3d_gqa_causal", "unknown version"});
+    broken_tests->insert({"attention_3d_gqa_scaled", "unknown version"});
+    broken_tests->insert({"attention_3d_gqa_softcap", "unknown version"});
+    broken_tests->insert({"attention_3d_gqa_with_past_and_present", "unknown version"});
+    broken_tests->insert({"attention_4d_gqa", "unknown version"});
+    broken_tests->insert({"attention_4d_gqa_attn_mask", "unknown version"});
+    broken_tests->insert({"attention_4d_gqa_causal", "unknown version"});
+    broken_tests->insert({"attention_4d_gqa_scaled", "unknown version"});
+    broken_tests->insert({"attention_4d_gqa_softcap", "unknown version"});
+    broken_tests->insert({"attention_4d_gqa_with_past_and_present", "unknown version"});
+    broken_tests->insert({"attention_4d_gqa_with_past_and_present_fp16", "unknown version"});
+    broken_tests->insert({"attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal", "unknown version"});
+    broken_tests->insert({"attention_4d_with_past_and_present_qk_matmul_bias_4d_mask_causal", "unknown version"});
+    broken_tests->insert({"attention_4d_diff_heads_mask4d_padded_kv", "need nonpad_kv_seqlen "});
+    broken_tests->insert({"rms_normalization_2d_axis1", "unknown version"});
+    broken_tests->insert({"rms_normalization_2d_axis_negative_1", "unknown version"});
+    broken_tests->insert({"rms_normalization_3d_axis2_epsilon", "unknown version"});
+    broken_tests->insert({"rms_normalization_3d_axis_negative_1_epsilon", "unknown version"});
+    broken_tests->insert({"rms_normalization_4d_axis3", "unknown version"});
+    broken_tests->insert({"rms_normalization_4d_axis_negative_1", "unknown version"});
+    broken_tests->insert({"rms_normalization_default_axis", "unknown version"});
+    // Fails since ONNX==1.20.0
+    broken_tests->insert({"attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal_expanded", "unknown version"});
+    broken_tests->insert({"attention_4d_with_past_and_present_qk_matmul_bias_4d_mask_causal_expanded", "unknown version"});
+    // Note: dft_irfft/dft_irfft_opset19/dft_rfft/dft_rfft_opset19 (previously listed here as
+    // "Fails since ONNX==1.21.0") are now in the common GetBrokenTests initializer above, since
+    // the CPU-materialized node runner (onnx#7959) exposes the same marginal FFT precision failure
+    // that onnx_backend_test_series_filters.jsonc already excludes globally.
+    broken_tests->insert({"bitcast_bool_to_uint8", "ORT BitCast kernel does not register bool type"});
   }
 
 #ifdef DISABLE_CONTRIB_OPS

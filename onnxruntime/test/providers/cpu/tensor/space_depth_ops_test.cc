@@ -1,10 +1,19 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+#include <string>
+#include <unordered_set>
+
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
+#include "core/framework/allocator.h"
+#include "core/framework/utils.h"
 #include "core/providers/cpu/tensor/space_depth_ops.h"
 #include "core/mlas/inc/mlas.h"
+#include "test/unittest_util/graph_transform_test_builder.h"
+#include "test/util/include/default_providers.h"
+#include "test/util/include/inference_session_wrapper.h"
 
 namespace onnxruntime {
 namespace test {
@@ -13,8 +22,184 @@ template <typename T>
 class TensorOpTest : public ::testing::Test {
 };
 
-using TensorOpTestTypes = ::testing::Types<float, MLFloat16, uint8_t>;
+using TensorOpTestTypes = ::testing::Types<float, MLFloat16, uint8_t, int8_t>;
 TYPED_TEST_SUITE(TensorOpTest, TensorOpTestTypes);
+
+TEST(TensorOpTest, RejectsNonPositiveBlocksizeBeforeShapeArithmetic) {
+  auto allocator = std::make_shared<CPUAllocator>();
+  Tensor input(DataTypeImpl::GetType<float>(), TensorShape({1, 1, 2, 2}), allocator);
+
+  for (const auto& [blocksize, is_space_to_depth] :
+       std::vector<std::pair<int64_t, bool>>{{0, true}, {-1, false}}) {
+    int64_t batch = 0;
+    int64_t input_depth = 0;
+    int64_t input_height = 0;
+    int64_t input_width = 0;
+    int64_t output_depth = 0;
+    int64_t output_height = 0;
+    int64_t output_width = 0;
+    const auto status = space_depth_internal::InputValidationsAndOutputDimsCalc(
+        blocksize, input, batch, input_depth, input_height, input_width,
+        output_depth, output_height, output_width, is_space_to_depth);
+    EXPECT_EQ(status.Code(), common::StatusCode::INVALID_ARGUMENT);
+    EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("blocksize to be greater than 0"));
+  }
+}
+
+TEST(TensorOpTest, RejectsBlocksizeWhoseSquareExceedsInt64) {
+  auto allocator = std::make_shared<CPUAllocator>();
+  Tensor input(DataTypeImpl::GetType<float>(), TensorShape({1, 1, 2, 2}), allocator);
+  int64_t batch = 0;
+  int64_t input_depth = 0;
+  int64_t input_height = 0;
+  int64_t input_width = 0;
+  int64_t output_depth = 0;
+  int64_t output_height = 0;
+  int64_t output_width = 0;
+
+  const auto status = space_depth_internal::InputValidationsAndOutputDimsCalc(
+      int64_t{1} << 32, input, batch, input_depth, input_height, input_width,
+      output_depth, output_height, output_width, false);
+
+  EXPECT_EQ(status.Code(), common::StatusCode::INVALID_ARGUMENT);
+  EXPECT_THAT(status.ErrorMessage(), testing::HasSubstr("multiple of (block_size * block_size)"));
+}
+
+TEST(TensorOpTest, SpaceToDepthOpset28Modes) {
+  constexpr int64_t blocksize = 2;
+  const std::vector<float> input = {0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f,
+                                    8.f, 9.f, 10.f, 11.f, 12.f, 13.f, 14.f, 15.f};
+
+  for (const auto& [mode, expected] : std::vector<std::pair<std::string, std::vector<float>>>{
+           {"DCR", {0.f, 2.f, 8.f, 10.f, 1.f, 3.f, 9.f, 11.f, 4.f, 6.f, 12.f, 14.f, 5.f, 7.f, 13.f, 15.f}},
+           {"CRD", {0.f, 2.f, 1.f, 3.f, 4.f, 6.f, 5.f, 7.f, 8.f, 10.f, 9.f, 11.f, 12.f, 14.f, 13.f, 15.f}}}) {
+    OpTester test("SpaceToDepth", 28);
+    test.SetAllowUnreleasedOnnxOpset();
+    test.AddAttribute("blocksize", blocksize);
+    test.AddAttribute("mode", mode.c_str());
+    test.AddInput<float>("input", {1, 2, 2, 4}, input);
+    test.AddOutput<float>("output", {1, 8, 1, 2}, expected);
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+  }
+}
+
+TEST(TensorOpTest, SpaceToDepthOpset28BlocksizeThree) {
+  OpTester test("SpaceToDepth", 28);
+  test.SetAllowUnreleasedOnnxOpset();
+  test.AddAttribute("blocksize", int64_t{3});
+  test.AddAttribute("mode", "CRD");
+  test.AddInput<float>("input", {1, 1, 3, 6},
+                       {0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f,
+                        9.f, 10.f, 11.f, 12.f, 13.f, 14.f, 15.f, 16.f, 17.f});
+  test.AddOutput<float>("output", {1, 9, 1, 2},
+                        {0.f, 3.f, 1.f, 4.f, 2.f, 5.f, 6.f, 9.f, 7.f,
+                         10.f, 8.f, 11.f, 12.f, 15.f, 13.f, 16.f, 14.f, 17.f});
+  test.Run();
+}
+
+#if defined(USE_CUDA) && defined(ENABLE_CUDA_NHWC_OPS)
+TEST(TensorOpTest, SpaceToDepthOpset28NhwcCrd) {
+  auto cuda_provider = DefaultCudaExecutionProvider();
+  if (cuda_provider == nullptr) {
+    GTEST_SKIP() << "CUDA execution provider is not available.";
+  }
+
+  OpTester test("SpaceToDepth", 28, kMSInternalNHWCDomain);
+  test.SetAllowUnreleasedOnnxOpset();
+  test.AddAttribute("blocksize", int64_t{2});
+  test.AddAttribute("mode", "CRD");
+  test.AddInput<float>("input", {1, 2, 4, 2},
+                       {0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f,
+                        8.f, 9.f, 10.f, 11.f, 12.f, 13.f, 14.f, 15.f});
+  test.AddOutput<float>("output", {1, 1, 2, 8},
+                        {0.f, 2.f, 8.f, 10.f, 1.f, 3.f, 9.f, 11.f,
+                         4.f, 6.f, 12.f, 14.f, 5.f, 7.f, 13.f, 15.f});
+
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(std::move(cuda_provider));
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+#endif
+
+TEST(TensorOpTest, DepthToSpaceOpset28Modes) {
+  constexpr int64_t blocksize = 2;
+  const std::vector<float> expected = {0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f,
+                                       8.f, 9.f, 10.f, 11.f, 12.f, 13.f, 14.f, 15.f};
+
+  for (const auto& [mode, input] : std::vector<std::pair<std::string, std::vector<float>>>{
+           {"DCR", {0.f, 2.f, 8.f, 10.f, 1.f, 3.f, 9.f, 11.f, 4.f, 6.f, 12.f, 14.f, 5.f, 7.f, 13.f, 15.f}},
+           {"CRD", {0.f, 2.f, 1.f, 3.f, 4.f, 6.f, 5.f, 7.f, 8.f, 10.f, 9.f, 11.f, 12.f, 14.f, 13.f, 15.f}}}) {
+    OpTester test("DepthToSpace", 28);
+    test.SetAllowUnreleasedOnnxOpset();
+    test.AddAttribute("blocksize", blocksize);
+    test.AddAttribute("mode", mode.c_str());
+    test.AddInput<float>("input", {1, 8, 1, 2}, input);
+    test.AddOutput<float>("output", {1, 2, 2, 4}, expected);
+    test.Run();
+  }
+}
+
+TEST(TensorOpTest, DepthToSpaceOpset28BlocksizeThree) {
+  OpTester test("DepthToSpace", 28);
+  test.SetAllowUnreleasedOnnxOpset();
+  test.AddAttribute("blocksize", int64_t{3});
+  test.AddAttribute("mode", "CRD");
+  test.AddInput<float>("input", {1, 9, 1, 2},
+                       {0.f, 3.f, 1.f, 4.f, 2.f, 5.f, 6.f, 9.f, 7.f,
+                        10.f, 8.f, 11.f, 12.f, 15.f, 13.f, 16.f, 14.f, 17.f});
+  test.AddOutput<float>("output", {1, 1, 3, 6},
+                        {0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f,
+                         9.f, 10.f, 11.f, 12.f, 13.f, 14.f, 15.f, 16.f, 17.f});
+  test.Run();
+}
+
+TEST(TensorOpTest, SpaceDepthOpset28RejectsInvalidAttributesAndShapes) {
+  const auto run_on_cpu = [](OpTester& test, const char* expected_failure) {
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    test.Run(OpTester::ExpectResult::kExpectFailure, expected_failure, {}, nullptr, &execution_providers);
+  };
+
+  {
+    OpTester test("SpaceToDepth", 28);
+    test.SetAllowUnreleasedOnnxOpset();
+    test.AddAttribute("blocksize", int64_t{2});
+    test.AddAttribute("mode", "invalid");
+    test.AddInput<float>("input", {1, 1, 2, 2}, {0.f, 1.f, 2.f, 3.f});
+    test.AddOutput<float>("output", {1, 4, 1, 1}, {0.f, 1.f, 2.f, 3.f});
+    run_on_cpu(test, "only 'DCR' and 'CRD' modes are supported");
+  }
+
+  {
+    OpTester test("DepthToSpace", 28);
+    test.SetAllowUnreleasedOnnxOpset();
+    test.AddAttribute("blocksize", int64_t{2});
+    test.AddAttribute("mode", "invalid");
+    test.AddInput<float>("input", {1, 4, 1, 1}, {0.f, 1.f, 2.f, 3.f});
+    test.AddOutput<float>("output", {1, 1, 2, 2}, {0.f, 1.f, 2.f, 3.f});
+    run_on_cpu(test, "only 'DCR' and 'CRD' modes are supported");
+  }
+
+  {
+    OpTester test("SpaceToDepth", 28);
+    test.SetAllowUnreleasedOnnxOpset();
+    test.AddAttribute("blocksize", int64_t{2});
+    test.AddInput<float>("input", {1, 1, 3, 4}, std::vector<float>(12));
+    test.AddOutput<float>("output", {1, 4, 1, 2}, std::vector<float>(8));
+    run_on_cpu(test, "input height to be a multiple");
+  }
+
+  {
+    OpTester test("DepthToSpace", 28);
+    test.SetAllowUnreleasedOnnxOpset();
+    test.AddAttribute("blocksize", int64_t{2});
+    test.AddInput<float>("input", {1, 3, 1, 1}, std::vector<float>(3));
+    test.AddOutput<float>("output", {1, 1, 2, 2}, std::vector<float>(4));
+    run_on_cpu(test, "Can't merge shape info");
+  }
+}
 
 TEST(TensorOpTest, SpaceToDepthTest_1) {
   OpTester test("SpaceToDepth");
@@ -77,6 +262,113 @@ TEST(TensorOpTest, SpaceToDepthTest_1_double) {
   test.AddOutput<double>("output", {N, C * blocksize * blocksize, H / blocksize, W / blocksize}, result);
   test.Run();
 }
+
+TEST(TensorOpTest, SpaceToDepthOpset28ModesAndProviderRouting) {
+  const std::vector<float> input{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  const std::vector<float> dcr{0, 2, 8, 10, 1, 3, 9, 11, 4, 6, 12, 14, 5, 7, 13, 15};
+  const std::vector<float> crd{0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12, 14, 13, 15};
+  for (int opset : {13, 27, 28}) {
+    for (const std::string mode : {"", "DCR", "CRD"}) {
+      if (opset < 28 && !mode.empty()) {
+        continue;
+      }
+      SCOPED_TRACE(opset);
+      SCOPED_TRACE(mode);
+      Model model("SpaceToDepthRouting", false, ModelMetaData(), PathString(),
+                  IOnnxRuntimeOpSchemaRegistryList(), {{kOnnxDomain, opset}}, {},
+                  DefaultLoggingManager().DefaultLogger());
+      ModelTestBuilder builder(model.MainGraph());
+      auto* x = builder.MakeInput<float>({1, 2, 2, 4}, input);
+      auto* z = builder.MakeOutput();
+      auto& node = builder.AddNode("SpaceToDepth", {x}, {z});
+      node.AddAttribute("blocksize", int64_t{2});
+      if (!mode.empty()) {
+        node.AddAttribute("mode", mode);
+      }
+      builder.SetGraphOutputs();
+      ASSERT_STATUS_OK(model.MainGraph().Resolve());
+      std::string model_data;
+      ASSERT_TRUE(model.ToProto().SerializeToString(&model_data));
+
+      InlinedVector<std::unique_ptr<IExecutionProvider>> providers;
+      providers.push_back(DefaultCpuExecutionProvider());
+      providers.push_back(DefaultCudaExecutionProvider());
+      const IExecutionProvider* cuda_nhwc_provider = nullptr;
+#ifdef ENABLE_CUDA_NHWC_OPS
+      providers.push_back(DefaultCudaNHWCExecutionProvider());
+      cuda_nhwc_provider = providers.back().get();
+#endif
+      providers.push_back(DefaultDmlExecutionProvider());
+      providers.push_back(DefaultOpenVINOExecutionProvider());
+      providers.push_back(DefaultMIGraphXExecutionProvider());
+#ifdef USE_CANN
+      OrtCANNProviderOptions cann_options{};
+      cann_options.enable_cann_graph = 1;
+      auto cann_factory = CannProviderFactoryCreator::Create(&cann_options);
+      ASSERT_NE(cann_factory, nullptr);
+      providers.push_back(cann_factory->CreateProvider());
+#endif
+      for (auto& provider : providers) {
+        if (!provider) {
+          continue;
+        }
+        const std::string provider_type = provider->Type();
+        const bool is_cuda_nhwc = provider.get() == cuda_nhwc_provider;
+        SCOPED_TRACE(provider_type);
+        SCOPED_TRACE(is_cuda_nhwc);
+        SessionOptions options;
+        options.graph_optimization_level = TransformerLevel::Default;
+        options.enable_mem_pattern = false;
+        options.execution_mode = ExecutionMode::ORT_SEQUENTIAL;
+        InferenceSessionWrapper session{options, GetEnvironment()};
+        ASSERT_STATUS_OK(session.RegisterExecutionProvider(std::move(provider)));
+        ASSERT_STATUS_OK(session.Load(model_data.data(), static_cast<int>(model_data.size())));
+        ASSERT_STATUS_OK(session.Initialize());
+        const bool falls_back_to_cpu =
+            opset == 28 && ((provider_type == kDmlExecutionProvider && mode == "CRD") ||
+                            provider_type == kOpenVINOExecutionProvider ||
+                            provider_type == kMIGraphXExecutionProvider ||
+                            provider_type == kCannExecutionProvider);
+        const bool uses_native_kernel = falls_back_to_cpu || provider_type == kCpuExecutionProvider ||
+                                        provider_type == kCudaExecutionProvider;
+        if (uses_native_kernel || provider_type == kDmlExecutionProvider ||
+            provider_type == kOpenVINOExecutionProvider) {
+          const std::string expected_provider = falls_back_to_cpu ? kCpuExecutionProvider : provider_type;
+          size_t compute_node_count = 0;
+          size_t layout_transpose_count = 0;
+          for (const auto& resolved_node : session.GetGraph().Nodes()) {
+            if (utils::IsMemcpyNode(resolved_node)) {
+              continue;
+            }
+            EXPECT_EQ(resolved_node.GetExecutionProviderType(), expected_provider);
+            // NHWC CUDA wraps the native kernel with NCHW/NHWC layout conversions.
+            if (is_cuda_nhwc && resolved_node.OpType() == "Transpose") {
+              ++layout_transpose_count;
+              continue;
+            }
+            ++compute_node_count;
+            // Graph EPs may replace supported operators with fused nodes.
+            if (uses_native_kernel) {
+              EXPECT_EQ(resolved_node.OpType(), "SpaceToDepth");
+            }
+          }
+          EXPECT_EQ(compute_node_count, 1u);
+          EXPECT_EQ(layout_transpose_count, is_cuda_nhwc ? 2u : 0u);
+        }
+
+        std::vector<OrtValue> fetches;
+        ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &fetches));
+        ASSERT_EQ(fetches.size(), 1u);
+        const auto& tensor = fetches[0].Get<Tensor>();
+        EXPECT_EQ(tensor.Shape(), TensorShape({1, 8, 1, 2}));
+        const auto& expected = mode == "CRD" ? crd : dcr;
+        const auto* actual = tensor.Data<float>();
+        EXPECT_EQ(std::vector<float>(actual, actual + tensor.Shape().Size()), expected);
+      }
+    }
+  }
+}
+
 TEST(TensorOpTest, SpaceToDepthTest_2) {
   OpTester test("SpaceToDepth");
   constexpr int64_t blocksize = 3;
@@ -157,6 +449,183 @@ TEST(TensorOpTest, SpaceToDepthTest_3) {
   test.AddOutput<float>("output", {N, C * blocksize * blocksize, H / blocksize, W / blocksize}, result);
 
   test.Run();
+}
+
+TYPED_TEST(TensorOpTest, SpaceToDepthTest_int) {
+  // Same data as SpaceToDepthTest_2 (values 0..107 fit in both int8_t and uint8_t).
+  // The typed suite covers float, MLFloat16, uint8_t and int8_t. The CPU kernel under
+  // test supports float/uint8_t/int8_t; MLFloat16 only runs on EPs that support it (e.g. CUDA).
+  OpTester test("SpaceToDepth");
+  constexpr int64_t blocksize = 3;
+  test.AddAttribute("blocksize", blocksize);
+  constexpr int64_t N = 2, C = 3, H = 3, W = 6;
+  const std::vector<float> X = {
+      0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 10.,
+      11., 12., 13., 14., 15., 16., 17., 18., 19., 20., 21.,
+      22., 23., 24., 25., 26., 27., 28., 29., 30., 31., 32.,
+      33., 34., 35., 36., 37., 38., 39., 40., 41., 42., 43.,
+      44., 45., 46., 47., 48., 49., 50., 51., 52., 53., 54.,
+      55., 56., 57., 58., 59., 60., 61., 62., 63., 64., 65.,
+      66., 67., 68., 69., 70., 71., 72., 73., 74., 75., 76.,
+      77., 78., 79., 80., 81., 82., 83., 84., 85., 86., 87.,
+      88., 89., 90., 91., 92., 93., 94., 95., 96., 97., 98.,
+      99., 100., 101., 102., 103., 104., 105., 106., 107.};
+
+  const std::vector<float> result = {
+      0., 3., 18., 21., 36., 39., 1., 4., 19., 22., 37.,
+      40., 2., 5., 20., 23., 38., 41., 6., 9., 24., 27.,
+      42., 45., 7., 10., 25., 28., 43., 46., 8., 11., 26.,
+      29., 44., 47., 12., 15., 30., 33., 48., 51., 13., 16.,
+      31., 34., 49., 52., 14., 17., 32., 35., 50., 53., 54.,
+      57., 72., 75., 90., 93., 55., 58., 73., 76., 91., 94.,
+      56., 59., 74., 77., 92., 95., 60., 63., 78., 81., 96.,
+      99., 61., 64., 79., 82., 97., 100., 62., 65., 80., 83.,
+      98., 101., 66., 69., 84., 87., 102., 105., 67., 70., 85.,
+      88., 103., 106., 68., 71., 86., 89., 104., 107.};
+
+  const std::vector<int64_t> output_shape = {2, 27, 1, 2};
+
+  if constexpr (std::is_same<TypeParam, float>::value) {
+    test.AddInput<float>("input", {N, C, H, W}, X);
+    test.AddOutput<float>("output", output_shape, result);
+  } else if constexpr (std::is_same<TypeParam, MLFloat16>::value) {
+    std::vector<TypeParam> X_fp16(X.size());
+    std::vector<TypeParam> result_fp16(result.size());
+    ConvertFloatToMLFloat16(X.data(), X_fp16.data(), X.size());
+    ConvertFloatToMLFloat16(result.data(), result_fp16.data(), result.size());
+    test.AddInput<TypeParam>("input", {N, C, H, W}, X_fp16);
+    test.AddOutput<TypeParam>("output", output_shape, result_fp16);
+  } else if constexpr (std::is_same<TypeParam, uint8_t>::value) {
+    std::vector<uint8_t> X_u8(X.size());
+    std::vector<uint8_t> result_u8(result.size());
+    ConvertFloatToUint8_t(X.data(), X_u8.data(), X.size());
+    ConvertFloatToUint8_t(result.data(), result_u8.data(), result.size());
+    test.AddInput<uint8_t>("input", {N, C, H, W}, X_u8);
+    test.AddOutput<uint8_t>("output", output_shape, result_u8);
+  } else if constexpr (std::is_same<TypeParam, int8_t>::value) {
+    std::vector<int8_t> X_i8(X.size());
+    std::vector<int8_t> result_i8(result.size());
+    ConvertFloatToInt8_t(X.data(), X_i8.data(), X.size());
+    ConvertFloatToInt8_t(result.data(), result_i8.data(), result.size());
+    test.AddInput<int8_t>("input", {N, C, H, W}, X_i8);
+    test.AddOutput<int8_t>("output", output_shape, result_i8);
+  } else {
+    ORT_THROW("Type not supported");
+  }
+
+  // Exclude the QNN EP, which does not support all of the tested element types (e.g. MLFloat16 and 8-bit integer).
+  std::unordered_set<std::string> excluded_eps = {kQnnExecutionProvider};
+  if constexpr (std::is_same<TypeParam, int8_t>::value) {
+    // TensorRT does not reject int8 input up front (as it does for uint8); instead it accepts the node
+    // and then fails at engine build time because int8 I/O without Q/DQ layers needs a calibrator or a
+    // set dynamic range. This op's 8-bit integer support targets the CPU EP, so exclude TensorRT here.
+    excluded_eps.insert(kTensorrtExecutionProvider);
+  }
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", excluded_eps);
+}
+
+// Explicitly exercises the opset 13 SpaceToDepth kernel registration with the supported element types.
+// Uses small data within int8_t's range [-128, 127] so the float -> int8_t conversion is exact.
+TYPED_TEST(TensorOpTest, SpaceToDepthTest_int_opset13) {
+  OpTester test("SpaceToDepth", 13);  // create an opset 13 model
+  constexpr int64_t blocksize = 2;
+  test.AddAttribute("blocksize", blocksize);
+  constexpr int64_t N = 1, C = 2, H = 2, W = 4;
+  const std::vector<float> X = {0., 1., 2., 3., 4., 5., 6., 7.,
+                                8., 9., 10., 11., 12., 13., 14., 15.};
+  const std::vector<float> result = {0., 2., 8., 10., 1., 3., 9., 11.,
+                                     4., 6., 12., 14., 5., 7., 13., 15.};
+  const std::vector<int64_t> output_shape = {N, C * blocksize * blocksize, H / blocksize, W / blocksize};
+
+  if constexpr (std::is_same<TypeParam, float>::value) {
+    test.AddInput<float>("input", {N, C, H, W}, X);
+    test.AddOutput<float>("output", output_shape, result);
+  } else if constexpr (std::is_same<TypeParam, MLFloat16>::value) {
+    std::vector<TypeParam> X_fp16(X.size());
+    std::vector<TypeParam> result_fp16(result.size());
+    ConvertFloatToMLFloat16(X.data(), X_fp16.data(), X.size());
+    ConvertFloatToMLFloat16(result.data(), result_fp16.data(), result.size());
+    test.AddInput<TypeParam>("input", {N, C, H, W}, X_fp16);
+    test.AddOutput<TypeParam>("output", output_shape, result_fp16);
+  } else if constexpr (std::is_same<TypeParam, uint8_t>::value) {
+    std::vector<uint8_t> X_u8(X.size());
+    std::vector<uint8_t> result_u8(result.size());
+    ConvertFloatToUint8_t(X.data(), X_u8.data(), X.size());
+    ConvertFloatToUint8_t(result.data(), result_u8.data(), result.size());
+    test.AddInput<uint8_t>("input", {N, C, H, W}, X_u8);
+    test.AddOutput<uint8_t>("output", output_shape, result_u8);
+  } else if constexpr (std::is_same<TypeParam, int8_t>::value) {
+    std::vector<int8_t> X_i8(X.size());
+    std::vector<int8_t> result_i8(result.size());
+    ConvertFloatToInt8_t(X.data(), X_i8.data(), X.size());
+    ConvertFloatToInt8_t(result.data(), result_i8.data(), result.size());
+    test.AddInput<int8_t>("input", {N, C, H, W}, X_i8);
+    test.AddOutput<int8_t>("output", output_shape, result_i8);
+  } else {
+    ORT_THROW("Type not supported");
+  }
+
+  // Exclude the QNN EP, which does not support all of the tested element types (e.g. MLFloat16 and 8-bit integer).
+  std::unordered_set<std::string> excluded_eps = {kQnnExecutionProvider};
+  if constexpr (std::is_same<TypeParam, int8_t>::value) {
+    // TensorRT does not reject int8 input up front (as it does for uint8); instead it accepts the node
+    // and then fails at engine build time because int8 I/O without Q/DQ layers needs a calibrator or a
+    // set dynamic range. This op's 8-bit integer support targets the CPU EP, so exclude TensorRT here.
+    excluded_eps.insert(kTensorrtExecutionProvider);
+  }
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", excluded_eps);
+}
+
+// Explicitly exercises the opset 13 DepthToSpace kernel registration with the supported element types.
+// Uses small data within int8_t's range [-128, 127] so the float -> int8_t conversion is exact.
+TYPED_TEST(TensorOpTest, DepthToSpaceTest_int_opset13) {
+  OpTester test("DepthToSpace", 13);  // create an opset 13 model (default mode = "DCR")
+  constexpr int64_t blocksize = 2;
+  test.AddAttribute("blocksize", blocksize);
+  constexpr int64_t N = 1, C = 8, H = 1, W = 2;
+  const std::vector<float> X = {0., 1., 2., 3., 4., 5., 6., 7.,
+                                8., 9., 10., 11., 12., 13., 14., 15.};
+  const std::vector<float> result = {0., 4., 1., 5., 8., 12., 9., 13.,
+                                     2., 6., 3., 7., 10., 14., 11., 15.};
+  const std::vector<int64_t> output_shape = {N, C / (blocksize * blocksize), H * blocksize, W * blocksize};
+
+  if constexpr (std::is_same<TypeParam, float>::value) {
+    test.AddInput<float>("input", {N, C, H, W}, X);
+    test.AddOutput<float>("output", output_shape, result);
+  } else if constexpr (std::is_same<TypeParam, MLFloat16>::value) {
+    std::vector<TypeParam> X_fp16(X.size());
+    std::vector<TypeParam> result_fp16(result.size());
+    ConvertFloatToMLFloat16(X.data(), X_fp16.data(), X.size());
+    ConvertFloatToMLFloat16(result.data(), result_fp16.data(), result.size());
+    test.AddInput<TypeParam>("input", {N, C, H, W}, X_fp16);
+    test.AddOutput<TypeParam>("output", output_shape, result_fp16);
+  } else if constexpr (std::is_same<TypeParam, uint8_t>::value) {
+    std::vector<uint8_t> X_u8(X.size());
+    std::vector<uint8_t> result_u8(result.size());
+    ConvertFloatToUint8_t(X.data(), X_u8.data(), X.size());
+    ConvertFloatToUint8_t(result.data(), result_u8.data(), result.size());
+    test.AddInput<uint8_t>("input", {N, C, H, W}, X_u8);
+    test.AddOutput<uint8_t>("output", output_shape, result_u8);
+  } else if constexpr (std::is_same<TypeParam, int8_t>::value) {
+    std::vector<int8_t> X_i8(X.size());
+    std::vector<int8_t> result_i8(result.size());
+    ConvertFloatToInt8_t(X.data(), X_i8.data(), X.size());
+    ConvertFloatToInt8_t(result.data(), result_i8.data(), result.size());
+    test.AddInput<int8_t>("input", {N, C, H, W}, X_i8);
+    test.AddOutput<int8_t>("output", output_shape, result_i8);
+  } else {
+    ORT_THROW("Type not supported");
+  }
+
+  // Exclude the QNN EP, which does not support all of the tested element types (e.g. MLFloat16 and 8-bit integer).
+  std::unordered_set<std::string> excluded_eps = {kQnnExecutionProvider};
+  if constexpr (std::is_same<TypeParam, int8_t>::value) {
+    // TensorRT does not reject int8 input up front (as it does for uint8); instead it accepts the node
+    // and then fails at engine build time because int8 I/O without Q/DQ layers needs a calibrator or a
+    // set dynamic range. This op's 8-bit integer support targets the CPU EP, so exclude TensorRT here.
+    excluded_eps.insert(kTensorrtExecutionProvider);
+  }
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", excluded_eps);
 }
 
 TEST(TensorOpTest, DepthToSpaceTest_1) {
@@ -319,12 +788,30 @@ TYPED_TEST(TensorOpTest, DepthToSpaceTest_3) {
     ConvertFloatToUint8_t(result.data(), result_u8.data(), result.size());
     test.AddInput<uint8_t>("input", {N, C, H, W}, X_u8);
     test.AddOutput<uint8_t>("output", {2, 3, 6, 4}, result_u8);
+  } else if constexpr (std::is_same<TypeParam, int8_t>::value) {
+    // Note: this shared float data runs up to 143, outside int8_t's range [-128, 127], so the
+    // float -> int8_t conversion of those values is implementation-defined. That is intentional and
+    // harmless here: DepthToSpace is a pure permutation and the same conversion is applied to both the
+    // input and the expected output, so the values wrap identically on both sides and still match.
+    std::vector<int8_t> X_i8(X.size());
+    std::vector<int8_t> result_i8(result.size());
+    ConvertFloatToInt8_t(X.data(), X_i8.data(), X.size());
+    ConvertFloatToInt8_t(result.data(), result_i8.data(), result.size());
+    test.AddInput<int8_t>("input", {N, C, H, W}, X_i8);
+    test.AddOutput<int8_t>("output", {2, 3, 6, 4}, result_i8);
   } else {
     ORT_THROW("Type not supported");
   }
 
   // type not supported by QNN EP: MLFloat16 and unsigned char
-  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kQnnExecutionProvider});
+  std::unordered_set<std::string> excluded_eps = {kQnnExecutionProvider};
+  if constexpr (std::is_same<TypeParam, int8_t>::value) {
+    // TensorRT does not reject int8 input up front (as it does for uint8); instead it accepts the node
+    // and then fails at engine build time because int8 I/O without Q/DQ layers needs a calibrator or a
+    // set dynamic range. This op's 8-bit integer support targets the CPU EP, so exclude TensorRT here.
+    excluded_eps.insert(kTensorrtExecutionProvider);
+  }
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", excluded_eps);
 }
 
 TYPED_TEST(TensorOpTest, DepthToSpaceTest_4) {
@@ -383,12 +870,30 @@ TYPED_TEST(TensorOpTest, DepthToSpaceTest_4) {
     ConvertFloatToUint8_t(result.data(), result_u8.data(), result.size());
     test.AddInput<uint8_t>("input", {N, C, H, W}, X_u8);
     test.AddOutput<uint8_t>("output", {2, 3, 6, 4}, result_u8);
+  } else if constexpr (std::is_same<TypeParam, int8_t>::value) {
+    // Note: this shared float data runs up to 143, outside int8_t's range [-128, 127], so the
+    // float -> int8_t conversion of those values is implementation-defined. That is intentional and
+    // harmless here: DepthToSpace is a pure permutation and the same conversion is applied to both the
+    // input and the expected output, so the values wrap identically on both sides and still match.
+    std::vector<int8_t> X_i8(X.size());
+    std::vector<int8_t> result_i8(result.size());
+    ConvertFloatToInt8_t(X.data(), X_i8.data(), X.size());
+    ConvertFloatToInt8_t(result.data(), result_i8.data(), result.size());
+    test.AddInput<int8_t>("input", {N, C, H, W}, X_i8);
+    test.AddOutput<int8_t>("output", {2, 3, 6, 4}, result_i8);
   } else {
     ORT_THROW("Type not supported");
   }
 
   // type not supported by QNN EP: MLFloat16 and unsigned char
-  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kQnnExecutionProvider});
+  std::unordered_set<std::string> excluded_eps = {kQnnExecutionProvider};
+  if constexpr (std::is_same<TypeParam, int8_t>::value) {
+    // TensorRT does not reject int8 input up front (as it does for uint8); instead it accepts the node
+    // and then fails at engine build time because int8 I/O without Q/DQ layers needs a calibrator or a
+    // set dynamic range. This op's 8-bit integer support targets the CPU EP, so exclude TensorRT here.
+    excluded_eps.insert(kTensorrtExecutionProvider);
+  }
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", excluded_eps);
 }
 
 TYPED_TEST(TensorOpTest, DepthToSpaceTest_5) {
@@ -429,12 +934,26 @@ TYPED_TEST(TensorOpTest, DepthToSpaceTest_5) {
     ConvertFloatToUint8_t(result.data(), result_u8.data(), result.size());
     test.AddInput<uint8_t>("input", {N, C, H, W}, X_u8);
     test.AddOutput<uint8_t>("output", {1, 1, 4, 6}, result_u8);
+  } else if constexpr (std::is_same<TypeParam, int8_t>::value) {
+    std::vector<int8_t> X_i8(X.size());
+    std::vector<int8_t> result_i8(result.size());
+    ConvertFloatToInt8_t(X.data(), X_i8.data(), X.size());
+    ConvertFloatToInt8_t(result.data(), result_i8.data(), result.size());
+    test.AddInput<int8_t>("input", {N, C, H, W}, X_i8);
+    test.AddOutput<int8_t>("output", {1, 1, 4, 6}, result_i8);
   } else {
     ORT_THROW("Type not supported");
   }
 
   // type not supported by QNN EP: MLFloat16 and unsigned char
-  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kQnnExecutionProvider});
+  std::unordered_set<std::string> excluded_eps = {kQnnExecutionProvider};
+  if constexpr (std::is_same<TypeParam, int8_t>::value) {
+    // TensorRT does not reject int8 input up front (as it does for uint8); instead it accepts the node
+    // and then fails at engine build time because int8 I/O without Q/DQ layers needs a calibrator or a
+    // set dynamic range. This op's 8-bit integer support targets the CPU EP, so exclude TensorRT here.
+    excluded_eps.insert(kTensorrtExecutionProvider);
+  }
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", excluded_eps);
 }
 
 TEST(TensorOpTest, DepthToSpaceTest_CRD_Batched) {
@@ -465,112 +984,6 @@ TEST(TensorOpTest, DepthToSpaceTest_CRD_Batched) {
   result.insert(result.end(), result.rbegin(), result.rend());
 
   test.AddOutput<float>("output", {2, 1, 4, 6}, result);
-  test.Run();
-}
-
-TEST(TensorOpTest, DepthToSpaceTest_WebGPU_DefaultMode1) {
-  OpTester test("DepthToSpace", 11);
-  constexpr int64_t blocksize = 2;
-  test.AddAttribute("blocksize", blocksize);
-
-  constexpr int64_t N = 1, C = 8, H = 1, W = 1;
-  std::vector<float> X = {0, 9, 18, 27, 36, 45, 54, 63};
-
-  test.AddInput<float>("input", {N, C, H, W}, X);
-
-  std::vector<float> result = {0, 18, 36, 54, 9, 27, 45, 63};
-
-  test.AddOutput<float>("output", {1, 2, 2, 2}, result);
-  test.Run();
-}
-
-TEST(TensorOpTest, DepthToSpaceTest_WebGPU_DefaultMode2) {
-  OpTester test("DepthToSpace", 11);
-  constexpr int64_t blocksize = 2;
-  test.AddAttribute("blocksize", blocksize);
-
-  constexpr int64_t N = 2, C = 8, H = 1, W = 2;
-  std::vector<float> X = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-                          29, 30, 31};
-
-  test.AddInput<float>("input", {N, C, H, W}, X);
-
-  std::vector<float> result = {0, 4, 1, 5, 8, 12, 9, 13, 2, 6, 3, 7, 10, 14, 11, 15, 16, 20, 17, 21, 24, 28, 25, 29, 18, 22, 19, 23, 26,
-                               30, 27, 31};
-
-  test.AddOutput<float>("output", {2, 2, 2, 4}, result);
-  test.Run();
-}
-
-TEST(TensorOpTest, DepthToSpaceTest_WebGPU_DCR1) {
-  OpTester test("DepthToSpace", 11);
-  constexpr int64_t blocksize = 2;
-  test.AddAttribute("blocksize", blocksize);
-  test.AddAttribute("mode", "DCR");
-
-  constexpr int64_t N = 1, C = 8, H = 1, W = 1;
-  std::vector<float> X = {0, 9, 18, 27, 36, 45, 54, 63};
-
-  test.AddInput<float>("input", {N, C, H, W}, X);
-
-  std::vector<float> result = {0, 18, 36, 54, 9, 27, 45, 63};
-
-  test.AddOutput<float>("output", {1, 2, 2, 2}, result);
-  test.Run();
-}
-
-TEST(TensorOpTest, DepthToSpaceTest_WebGPU_DCR2) {
-  OpTester test("DepthToSpace", 11);
-  constexpr int64_t blocksize = 2;
-  test.AddAttribute("blocksize", blocksize);
-  test.AddAttribute("mode", "DCR");
-
-  constexpr int64_t N = 2, C = 8, H = 1, W = 2;
-  std::vector<float> X = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-                          29, 30, 31};
-
-  test.AddInput<float>("input", {N, C, H, W}, X);
-
-  std::vector<float> result = {0, 4, 1, 5, 8, 12, 9, 13, 2, 6, 3, 7, 10, 14, 11, 15, 16, 20, 17, 21, 24, 28, 25, 29, 18, 22, 19, 23, 26,
-                               30, 27, 31};
-
-  test.AddOutput<float>("output", {2, 2, 2, 4}, result);
-  test.Run();
-}
-
-TEST(TensorOpTest, DepthToSpaceTest_WebGPU_CRD1) {
-  OpTester test("DepthToSpace", 11);
-  constexpr int64_t blocksize = 2;
-  test.AddAttribute("blocksize", blocksize);
-  test.AddAttribute("mode", "CRD");
-
-  constexpr int64_t N = 1, C = 8, H = 1, W = 1;
-  std::vector<float> X = {0, 9, 18, 27, 36, 45, 54, 63};
-
-  test.AddInput<float>("input", {N, C, H, W}, X);
-
-  std::vector<float> result = {0, 9, 18, 27, 36, 45, 54, 63};
-
-  test.AddOutput<float>("output", {1, 2, 2, 2}, result);
-  test.Run();
-}
-
-TEST(TensorOpTest, DepthToSpaceTest_WebGPU_CRD2) {
-  OpTester test("DepthToSpace", 11);
-  constexpr int64_t blocksize = 2;
-  test.AddAttribute("blocksize", blocksize);
-  test.AddAttribute("mode", "CRD");
-
-  constexpr int64_t N = 2, C = 8, H = 1, W = 2;
-  std::vector<float> X = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-                          29, 30, 31};
-
-  test.AddInput<float>("input", {N, C, H, W}, X);
-
-  std::vector<float> result = {0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12, 14, 13, 15, 16, 18, 17, 19, 20, 22, 21, 23, 24, 26, 25, 27, 28,
-                               30, 29, 31};
-
-  test.AddOutput<float>("output", {2, 2, 2, 4}, result);
   test.Run();
 }
 

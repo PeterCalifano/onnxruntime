@@ -39,9 +39,43 @@ class ResizeOpBuilder : public BaseOpBuilder {
 };
 
 // Helper functions
+
+// Given the indices of the (up to 4) input dims that Resize actually changes,
+// determine the two axes WebNN's resample2d should operate on.
+// resample2d always resamples exactly 2 axes (its scales/sizes/axes are length-2 lists),
+// so at most two dims may change. WebNN spec allows those two axes to be any two
+// distinct dims of the input.
+// Returns false only if more than two dims change, which resample2d cannot express.
+bool GetResample2dAxes(const std::vector<int64_t>& changed_axes,
+                       std::vector<int64_t>& axes,
+                       const logging::Logger& logger) {
+  // changed_axes is expected to be sorted ascending (built by scanning dims 0..3).
+  if (changed_axes.size() > 2) {
+    LOGS(logger, VERBOSE) << "Resize: WebNN resample2d can resample at most 2 axes, but "
+                          << changed_axes.size() << " dims are being resized";
+    return false;
+  }
+
+  if (changed_axes.size() == 2) {
+    axes = changed_axes;
+  } else if (changed_axes.size() == 1) {
+    // Only one dim is scaled; pad with an adjacent axis so axes has the required length 2.
+    // Resampling an axis whose scale is 1 / size is unchanged is a no-op, so the partner is
+    // arbitrary; an adjacent one keeps the common single-spatial-axis case on the trailing axes.
+    const int64_t a = changed_axes[0];
+    axes = (a < 3) ? std::vector<int64_t>{a, a + 1} : std::vector<int64_t>{a - 1, a};
+  } else {
+    // No dim changes (identity resize); default to the trailing spatial axes.
+    axes = {2, 3};
+  }
+
+  return true;
+}
+
 bool GetResizeScalesAndAxes(const GraphViewer& graph_viewer,
-                            const Node& node, std::vector<float>& scales,
-                            std::vector<int64_t>& axes, const bool is_nhwc,
+                            const Node& node,
+                            std::vector<float>& scales,
+                            std::vector<int64_t>& axes,
                             const logging::Logger& logger) {
   const auto& input_defs = node.InputDefs();
   if (input_defs.size() < 3)
@@ -79,35 +113,30 @@ bool GetResizeScalesAndAxes(const GraphViewer& graph_viewer,
     scales = std::vector<float>{scales_data, scales_data + 2};
   } else {
     // Before opset 18, 'scales' should have 4 elements.
-    // Make sure 'scales' is not trying to scale on N/C channels here.
+    // Infer the two axes to resample from whichever dims are actually scaled (scale != 1),
+    // so that both NCHW ([1,1,sh,sw]) and NHWC ([1,sh,sw,1]) layouts are supported.
     std::vector<float> onnx_scales{scales_data, scales_data + 4};
-    // 'scales' input has been transposed to NHWC layout if it is NHWC preferred layout.
-    const float scale_n = onnx_scales[0];
-    const float scale_c = is_nhwc ? onnx_scales[3] : onnx_scales[1];
-    const float scale_h = is_nhwc ? onnx_scales[1] : onnx_scales[2];
-    const float scale_w = is_nhwc ? onnx_scales[2] : onnx_scales[3];
-    if (scale_n != 1.0f || scale_c != 1.0f) {
-      LOGS(logger, VERBOSE) << "Scales of N/C channel should be 1"
-                            << "Scales of N/C channels are not supported"
-                            << ", scale_n, " << scale_n << ", scale_c, " << scale_c;
+    std::vector<int64_t> changed_axes;
+    for (size_t i = 0; i < 4; ++i) {
+      if (onnx_scales[i] != 1.0f) {
+        changed_axes.push_back(static_cast<int64_t>(i));
+      }
+    }
+
+    if (!GetResample2dAxes(changed_axes, axes, logger)) {
       return false;
     }
 
-    scales = {scale_h, scale_w};
-    axes = {2, 3};
-  }
-
-  if (is_nhwc) {
-    // For NHWC preferred layout, we need to convert axes from NCHW to NHWC.
-    axes = convertAxesFromNCHWtoNHWC(axes);
+    scales = {onnx_scales[static_cast<size_t>(axes[0])], onnx_scales[static_cast<size_t>(axes[1])]};
   }
 
   return true;
 }
 
 bool GetResizeSizesAndAxes(const GraphViewer& graph_viewer,
-                           const Node& node, std::vector<int64_t>& sizes,
-                           std::vector<int64_t>& axes, const bool is_nhwc,
+                           const Node& node,
+                           std::vector<int64_t>& sizes,
+                           std::vector<int64_t>& axes,
                            const gsl::span<int64_t>& input_shape,
                            const logging::Logger& logger) {
   const auto& input_defs = node.InputDefs();
@@ -145,27 +174,23 @@ bool GetResizeSizesAndAxes(const GraphViewer& graph_viewer,
     sizes = std::vector<int64_t>{sizes_data, sizes_data + 2};
   } else {
     // Before opset 18, 'sizes' should have 4 elements.
-    // Make sure 'sizes' is not trying to resize on N/C channels here.
+    // Infer the two axes to resample from whichever dims actually change size,
+    // so that both NCHW and NHWC layouts are supported.
     std::vector<int64_t> onnx_sizes{sizes_data, sizes_data + 4};
-    auto size_n = onnx_sizes[0];
-    const int c_idx = is_nhwc ? 3 : 1;
-    if (size_n != input_shape[0] || onnx_sizes[c_idx] != input_shape[c_idx]) {
-      LOGS(logger, VERBOSE) << "Output sizes of N/C chanel should match the input sizes, "
-                            << "Resize of N/C channels are not supported"
-                            << ", input_size_n, " << input_shape[0] << ", output_size_n, " << size_n
-                            << ". input_size_c, " << input_shape[c_idx] << ", output_size_c, " << onnx_sizes[c_idx];
+    std::vector<int64_t> changed_axes;
+    for (size_t i = 0; i < 4; ++i) {
+      // input_shape[i] may be -1 for a dynamic dim; such a dim is treated as changed
+      // since we can't prove it stays the same.
+      if (onnx_sizes[i] != input_shape[i]) {
+        changed_axes.push_back(static_cast<int64_t>(i));
+      }
+    }
+
+    if (!GetResample2dAxes(changed_axes, axes, logger)) {
       return false;
     }
-    // 'sizes' input has been transposed to NHWC layout if it is NHWC preferred layout.
-    const int64_t sizes_h = is_nhwc ? onnx_sizes[1] : onnx_sizes[2];
-    const int64_t sizes_w = is_nhwc ? onnx_sizes[2] : onnx_sizes[3];
-    sizes = {sizes_h, sizes_w};
-    axes = {2, 3};
-  }
 
-  if (is_nhwc) {
-    // For NHWC preferred layout, we need to convert 'axes' from NCHW to NHWC.
-    axes = convertAxesFromNCHWtoNHWC(axes);
+    sizes = {onnx_sizes[static_cast<size_t>(axes[0])], onnx_sizes[static_cast<size_t>(axes[1])]};
   }
 
   return true;
@@ -213,25 +238,23 @@ Status ResizeOpBuilder::AddToModelBuilderImpl(ModelBuilder& model_builder,
   std::vector<uint32_t> webnn_sizes;
   std::vector<int64_t> axes = GetResolvedAxes(helper, 4);  // We already checked input shape is 4D in IsOpSupportedImpl.
   std::string sizes_name = GetTensorName(input_defs, 3);
-  const bool is_nhwc = model_builder.GetPreferredLayout() == DataLayout::NHWC;
 
   // We know we have either a 'scales' or 'sizes' input so this is safe.
   // Check for 'sizes' first.
   // This handles Resize-11 where 'scales' was a required input but 'sizes' were used if provided.
   bool using_sizes = !sizes_name.empty() && Contains(initializers, sizes_name);
   if (using_sizes) {
-    ORT_RETURN_IF_NOT(GetResizeSizesAndAxes(model_builder.GetGraphViewer(), node, sizes, axes, is_nhwc,
-                                            input_shape, logger),
+    ORT_RETURN_IF_NOT(GetResizeSizesAndAxes(model_builder.GetGraphViewer(), node, sizes, axes, input_shape, logger),
                       "Error getting Resize sizes");
-    webnn_sizes = GetNarrowedIntfromInt64<uint32_t>(sizes);
+    webnn_sizes = GetNarrowedIntFromInt64<uint32_t>(sizes);
     options.set("sizes", emscripten::val::array(webnn_sizes));
   } else {
-    ORT_RETURN_IF_NOT(GetResizeScalesAndAxes(model_builder.GetGraphViewer(), node, scales, axes, is_nhwc, logger),
+    ORT_RETURN_IF_NOT(GetResizeScalesAndAxes(model_builder.GetGraphViewer(), node, scales, axes, logger),
                       "Error getting Resize scales");
     options.set("scales", emscripten::val::array(scales));
   }
 
-  std::vector<uint32_t> webnn_axes = GetNarrowedIntfromInt64<uint32_t>(axes);
+  std::vector<uint32_t> webnn_axes = GetNarrowedIntFromInt64<uint32_t>(axes);
   options.set("axes", emscripten::val::array(webnn_axes));
 
   emscripten::val input = model_builder.GetOperand(input_defs[0]->Name());
@@ -321,15 +344,14 @@ bool ResizeOpBuilder::IsOpSupportedImpl(const GraphViewer& graph_viewer,
       }
     }
 
-    const bool is_nhwc = node.Domain() == kMSInternalNHWCDomain;
     if (using_sizes) {  // We are using 'sizes'.
       std::vector<int64_t> sizes;
-      if (!GetResizeSizesAndAxes(graph_viewer, node, sizes, axes, is_nhwc, input_shape, logger)) {
+      if (!GetResizeSizesAndAxes(graph_viewer, node, sizes, axes, input_shape, logger)) {
         return false;
       }
     } else {  // We are using 'scales'.
       std::vector<float> scales;
-      if (!GetResizeScalesAndAxes(graph_viewer, node, scales, axes, is_nhwc, logger)) {
+      if (!GetResizeScalesAndAxes(graph_viewer, node, scales, axes, logger)) {
         return false;
       }
     }

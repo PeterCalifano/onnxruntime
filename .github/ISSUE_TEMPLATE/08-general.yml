@@ -110,8 +110,6 @@ body:
         - OpenVINO
         - TensorRT
         - NNAPI
-        - ACL
-        - ArmNN
         - MIGraphX
         - Rockchip NPU
         - SNPE

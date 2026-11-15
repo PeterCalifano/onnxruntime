@@ -1,4 +1,5 @@
 # build, distribute, and bins (+ python proto bindings)
+build.*/
 build
 build_*/
 install/*
@@ -33,6 +34,7 @@ onnxruntime_profile*.json
 /docs/python/*_LICENSE
 /LICENSE.txt
 /csharp/**/obj/
+/plugin-ep-*/csharp/**/obj/
 /csharp/**/bin/
 /csharp/Directory.Build.props
 docs/python/inference/*.onnx

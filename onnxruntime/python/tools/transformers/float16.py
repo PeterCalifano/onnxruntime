@@ -210,13 +210,16 @@ def convert_float_to_float16(
     if isinstance(model, str):
         model_path = model
         if version.parse(onnx.__version__) >= version.parse("1.8.0") and not disable_shape_infer:
-            # shape_infer_model_path should be in the same folder of model_path
-            with tempfile.NamedTemporaryFile(dir=os.path.dirname(model_path)) as tmpfile:
+            # Keep external data paths relative to the original model and close the handle before ONNX reopens it.
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(model_path), delete=False) as tmpfile:
                 shape_infer_model_path = tmpfile.name
+            try:
                 # infer_shapes_path can be used for model >2GB, and infer_shapes cannot.
                 infer_shapes_path(model_path, shape_infer_model_path)
                 model = onnx.load(shape_infer_model_path)
                 disable_shape_infer = True
+            finally:
+                os.remove(shape_infer_model_path)
         else:
             model = onnx.load(model_path)
 
@@ -237,6 +240,14 @@ def convert_float_to_float16(
         node_block_list = []
     op_block_list = set(op_block_list)
     node_block_list = set(node_block_list)
+
+    # Build opset-aware always_float_inputs: Resize input layout differs between opset 10 and 11+.
+    # Opset 10: [X, scales] — scales at index 1 must stay float32.
+    # Opset 11+: [X, roi, scales, sizes] — scales at index 2 must stay float32; roi (index 1) allows fp16.
+    onnx_opset = max((o.version for o in model.opset_import if o.domain in ("", "ai.onnx")), default=11)
+    always_float_inputs = dict(ALWAYS_FLOAT_INPUTS)
+    if onnx_opset <= 10:
+        always_float_inputs["Resize"] = [1]
 
     logger.debug(
         f"fp16 parameters: min_positive_val={min_positive_val} max_finite_val={max_finite_val} keep_io_types={keep_io_types} disable_shape_infer={disable_shape_infer} op_block_list={op_block_list} node_block_list={node_block_list} force_fp16_initializers={force_fp16_initializers}"
@@ -334,7 +345,7 @@ def convert_float_to_float16(
                         if input_name in fp32_initializers:
                             # For Resize/GroupNorm, only the first input can be float16
                             use_fp32_weight = is_node_blocked or (
-                                i in ALWAYS_FLOAT_INPUTS.get(n.op_type, [])
+                                i in always_float_inputs.get(n.op_type, [])
                                 and i not in force_fp16_inputs_dict.get(n.op_type, [])
                             )
                             fp32_initializers[input_name].add_node(n, use_fp32_weight)
@@ -370,8 +381,16 @@ def convert_float_to_float16(
                             if (n.op_type in ["RandomNormal", "RandomUniform", "SequenceEmpty"]) and not has_dtype:
                                 n.attribute.extend([helper.make_attribute("dtype", TensorProto.FLOAT16)])
 
+                        if (
+                            n.domain in ("", "ai.onnx")
+                            and n.op_type == "ConstantOfShape"
+                            and not any(attr.name == "value" for attr in n.attribute)
+                        ):
+                            value = helper.make_tensor("value", TensorProto.FLOAT16, [1], [0])
+                            n.attribute.extend([helper.make_attribute("value", value)])
+
                         # For Resize/GroupNorm, attribute data type cannot be changed
-                        if n.op_type not in ALWAYS_FLOAT_INPUTS or n.op_type in force_fp16_inputs_dict:
+                        if n.op_type not in always_float_inputs or n.op_type in force_fp16_inputs_dict:
                             for attr in n.attribute:
                                 next_level.append(attr)  # noqa: PERF402
                         else:
@@ -414,25 +433,30 @@ def convert_float_to_float16(
                     f"initializer is used by both fp32 and fp16 nodes. Consider add these nodes to block list:{value.fp16_nodes}"
                 )
 
+    cast_output_names: dict[tuple[str, int], str] = {}
+
     # Some operators have data type fixed as float for some input. Add a float16 to float cast for those inputs.
     for node in mixed_float_type_node_list:
         for i, input_name in enumerate(node.input):
-            if i not in ALWAYS_FLOAT_INPUTS[node.op_type] or i in force_fp16_inputs_dict.get(node.op_type, []):
+            if i not in always_float_inputs[node.op_type] or i in force_fp16_inputs_dict.get(node.op_type, []):
                 continue
             for value_info in value_info_list:
                 if input_name == value_info.name:
-                    # create new value_info for current node's new input name
-                    new_value_info = model.graph.value_info.add()
-                    new_value_info.CopyFrom(value_info)
-                    output_name = node.name + "_input_cast_" + str(i)
-                    new_value_info.name = output_name
-                    new_value_info.type.tensor_type.elem_type = TensorProto.FLOAT
-                    # add Cast node (from tensor(float16) to tensor(float) before current node
-                    node_name = node.name + "_input_cast" + str(i)
-                    new_node = [helper.make_node("Cast", [input_name], [output_name], to=1, name=node_name)]
-                    model.graph.node.extend(new_node)
+                    cast_key = (input_name, TensorProto.FLOAT)
+                    if cast_key not in cast_output_names:
+                        # create new value_info for the shared Cast output
+                        new_value_info = model.graph.value_info.add()
+                        new_value_info.CopyFrom(value_info)
+                        output_name = input_name + "_cast_to_fp32"
+                        new_value_info.name = output_name
+                        new_value_info.type.tensor_type.elem_type = TensorProto.FLOAT
+                        # add Cast node (from tensor(float16) to tensor(float) before current node
+                        node_name = input_name + "_cast_to_fp32_node"
+                        new_node = [helper.make_node("Cast", [input_name], [output_name], to=1, name=node_name)]
+                        model.graph.node.extend(new_node)
+                        cast_output_names[cast_key] = output_name
                     # change current node's input name
-                    node.input[i] = output_name
+                    node.input[i] = cast_output_names[cast_key]
                     break
 
     accuracy_type = TensorProto.BFLOAT16 if use_bfloat16_as_blocked_nodes_dtype else TensorProto.FLOAT
@@ -445,18 +469,24 @@ def convert_float_to_float16(
             input_name = node.input[i]
             for value_info in value_info_list:
                 if input_name == value_info.name:
-                    # create new value_info for current node's new input name
-                    new_value_info = model.graph.value_info.add()
-                    new_value_info.CopyFrom(value_info)
-                    output_name = node.name + "_input_cast_" + str(i)
-                    new_value_info.name = output_name
-                    new_value_info.type.tensor_type.elem_type = accuracy_type
-                    # add Cast node (from tensor(float16) to tensor(float) before current node
-                    node_name = node.name + "_input_cast" + str(i)
-                    new_node = [helper.make_node("Cast", [input_name], [output_name], to=accuracy_type, name=node_name)]
-                    model.graph.node.extend(new_node)
+                    cast_key = (input_name, accuracy_type)
+                    if cast_key not in cast_output_names:
+                        # create new value_info for the shared Cast output
+                        new_value_info = model.graph.value_info.add()
+                        new_value_info.CopyFrom(value_info)
+                        cast_type_name = "fp32" if accuracy_type == TensorProto.FLOAT else "bfloat16"
+                        output_name = input_name + f"_cast_to_{cast_type_name}"
+                        new_value_info.name = output_name
+                        new_value_info.type.tensor_type.elem_type = accuracy_type
+                        # add Cast node (from tensor(float16) to tensor(float) before current node
+                        node_name = input_name + f"_cast_to_{cast_type_name}_node"
+                        new_node = [
+                            helper.make_node("Cast", [input_name], [output_name], to=accuracy_type, name=node_name)
+                        ]
+                        model.graph.node.extend(new_node)
+                        cast_output_names[cast_key] = output_name
                     # change current node's input name
-                    node.input[i] = output_name
+                    node.input[i] = cast_output_names[cast_key]
                     break
         # if output's name is in the value_info_list meaning output is tensor(float16) type, insert a float to
         # float16 Cast node after the node, change current node's output name and create new value_info for the new name
@@ -467,15 +497,15 @@ def convert_float_to_float16(
                     # create new value_info for current node's new output
                     new_value_info = model.graph.value_info.add()
                     new_value_info.CopyFrom(value_info)
-                    input_name = node.name + "_output_cast_" + str(i)
-                    new_value_info.name = input_name
+                    output_cast_name = output + "_cast_to_fp16"
+                    new_value_info.name = output_cast_name
                     new_value_info.type.tensor_type.elem_type = accuracy_type
                     # add Cast node (from tensor(float) to tensor(float16) after current node
-                    node_name = node.name + "_output_cast" + str(i)
-                    new_node = [helper.make_node("Cast", [input_name], [output], to=10, name=node_name)]
+                    node_name = output + "_cast_to_fp16_node"
+                    new_node = [helper.make_node("Cast", [output_cast_name], [output], to=10, name=node_name)]
                     model.graph.node.extend(new_node)
-                    # change current node's input name
-                    node.output[i] = input_name
+                    # change current node's output name
+                    node.output[i] = output_cast_name
                     break
     return model
 

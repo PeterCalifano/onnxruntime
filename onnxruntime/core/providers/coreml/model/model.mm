@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/common/common.h"
@@ -146,6 +147,23 @@ Status CreateInputFeatureProvider(const std::unordered_map<std::string, OnnxTens
 
         break;
       }
+      case ONNX_NAMESPACE::TensorProto_DataType_BOOL: {
+        // CoreML has no bool MLMultiArray; the bool feature is exposed as int32 (see the model builder's
+        // RewriteBoolGraphIOBoundaries). Convert the bool input to int32 (0/1).
+        data_type = MLMultiArrayDataTypeInt32;
+
+        const auto num_elements = narrow<size_t>(ShapeSize(shape));
+        const auto input_span = gsl::span{static_cast<const bool*>(onnx_tensor_data.buffer), num_elements};
+        auto conversion_buffer = std::make_unique<int32_t[]>(num_elements);
+        const auto conversion_span = gsl::span{conversion_buffer.get(), num_elements};
+        std::transform(input_span.begin(), input_span.end(), conversion_span.begin(),
+                       [](bool v) { return v ? 1 : 0; });
+
+        conversion_buffers.emplace_back(std::move(conversion_buffer));
+        data_pointer = conversion_buffers.back().get();
+
+        break;
+      }
       default: {
         return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL, "Output data type is not supported, actual type: ",
                                onnx_tensor_data.tensor_info.data_type);
@@ -250,6 +268,26 @@ Status CopyMLMultiArrayBuffer(const void* mlmultiarray_buffer, void* tensor_buff
       }
       break;
     }
+    // CoreML has no bool MLMultiArray; a bool output is produced as int32 (see the model builder's
+    // RewriteBoolGraphIOBoundaries) and converted back to bool here.
+    case ONNX_NAMESPACE::TensorProto_DataType_BOOL: {
+      ORT_RETURN_IF(array.dataType != MLMultiArrayDataTypeInt32,
+                    "CoreML output data type is not MLMultiArrayDataTypeInt32");
+
+      const int32_t* src_buffer = static_cast<const int32_t*>(mlmultiarray_buffer);
+      bool* dst_buffer = static_cast<bool*>(tensor_buffer);
+
+      for (int64_t idx = 0; idx < num_blocks; ++idx) {
+        auto input_span = gsl::span{src_buffer, static_cast<size_t>(block_size)};
+        auto output_span = gsl::span{dst_buffer, static_cast<size_t>(block_size)};
+        std::transform(input_span.begin(), input_span.end(), output_span.begin(),
+                       [](int32_t v) { return v != 0; });
+
+        src_buffer += stride;
+        dst_buffer += block_size;
+      }
+      break;
+    }
     default:
       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
                              "Output data type is not supported, actual type: ", onnx_data_type);
@@ -337,9 +375,11 @@ void ProfileComputePlan(NSURL* compileUrl, MLModelConfiguration* config) {
   [MLComputePlan loadContentsOfURL:compileUrl
                      configuration:config
                  completionHandler:^(MLComputePlan* _Nullable computePlan, NSError* _Nullable error) {
+                   auto signal_completion = gsl::finally([fd_sema]() {
+                     dispatch_semaphore_signal(fd_sema);
+                   });
                    if (!computePlan) {
                      NSLog(@"Error loading compute plan: %@", error);
-                     // Handle error.
                      return;
                    }
                    MLModelStructureProgram* program = computePlan.modelStructure.program;
@@ -353,10 +393,12 @@ void ProfileComputePlan(NSURL* compileUrl, MLModelConfiguration* config) {
                                                                                                      BOOL* _Nonnull __unused stop) {
                      NSLog(@"profile function : %@", function_name);
                      ProfileBlock(computePlan, function.block);
-                     dispatch_semaphore_signal(fd_sema);
                    }];
                  }];
-  long status = dispatch_semaphore_wait(fd_sema, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * 60 * NSEC_PER_SEC)));
+  // Core ML only provides an asynchronous API; finish profiling before model loading continues.
+  // NOLINTNEXTLINE(clang-analyzer-optin.performance.GCDAntipattern)
+  const auto status = dispatch_semaphore_wait(
+      fd_sema, dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(5 * 60 * NSEC_PER_SEC)));
   if (status != 0) {
     NSLog(@"profile function : timeout");
   }
@@ -654,7 +696,7 @@ Status Execution::Predict(const std::unordered_map<std::string, OnnxTensorData>&
                                                    num_blocks, block_size, stride, tensor_info);
             }
 
-            ORT_RETURN_IF_ERROR(copy_status);
+            ORT_RETURN_IF_ERROR(std::move(copy_status));
           }
         }
       }

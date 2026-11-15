@@ -3,11 +3,13 @@
 
 #include "gtest/gtest.h"
 
+#include "core/providers/cpu/math/matmul_helper.h"
 #include "test/providers/provider_test_utils.h"
-#include "test/providers/run_options_config_keys.h"
 #include "test/common/dnnl_op_test_utils.h"
 #include "test/common/cuda_op_test_utils.h"
 #include "test/common/tensor_op_test_utils.h"
+#include "test/test_environment.h"
+#include "test/unittest_util/graph_transform_test_builder.h"
 #include "default_providers.h"
 
 namespace onnxruntime {
@@ -179,6 +181,38 @@ std::vector<MatMulTestData<T>> GenerateTestCases() {
               2436, 2656, 2876,
               3108, 3392, 3676,
               3780, 4128, 4476,
+           // clang-format on
+       })});
+
+  test_cases.push_back(
+      {"test 3D tensors with batchA = 3, M = 2, N = 3",
+       {3, 2, 8},
+       {1, 8, 3},
+       {3, 2, 3},
+       real_expected_vals({
+           // clang-format off
+              420, 448, 476,
+              1092, 1184, 1276,
+              1764, 1920, 2076,
+              2436, 2656, 2876,
+              3108, 3392, 3676,
+              3780, 4128, 4476,
+           // clang-format on
+       })});
+
+  test_cases.push_back(
+      {"test 3D tensors with batchA = 3, M = 2, N = 4",
+       {3, 2, 8},
+       {1, 8, 4},
+       {3, 2, 4},
+       real_expected_vals({
+           // clang-format off
+              560, 588, 616, 644,
+              1456, 1548, 1640, 1732,
+              2352, 2508, 2664, 2820,
+              3248, 3468, 3688, 3908,
+              4144, 4428, 4712, 4996,
+              5040, 5388, 5736, 6084,
            // clang-format on
        })});
 
@@ -366,7 +400,24 @@ TEST(MathOpTest, MatMulFloatType) {
   RunMatMulTest<float>(7, false, true);
 }
 
-#if defined(USE_CUDA) || defined(USE_ROCM) || defined(USE_COREML) || defined(USE_XNNPACK)
+TEST(MathOpTest, MatMulFloat16Cpu) {
+  // M > 2 and a non-constant B exercise the regular HalfGemm dispatch path.
+  OpTester test("MatMul", 14);
+  test.AddInput<MLFloat16>("A", {3, 2},
+                           {MLFloat16(1.0f), MLFloat16(2.0f),
+                            MLFloat16(3.0f), MLFloat16(4.0f),
+                            MLFloat16(5.0f), MLFloat16(6.0f)});
+  test.AddInput<MLFloat16>("B", {2, 2},
+                           {MLFloat16(7.0f), MLFloat16(8.0f),
+                            MLFloat16(9.0f), MLFloat16(10.0f)});
+  test.AddOutput<MLFloat16>("Y", {3, 2},
+                            {MLFloat16(25.0f), MLFloat16(28.0f),
+                             MLFloat16(57.0f), MLFloat16(64.0f),
+                             MLFloat16(89.0f), MLFloat16(100.0f)});
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
+#if defined(USE_CUDA) || defined(USE_COREML) || defined(USE_XNNPACK)
 TEST(MathOpTest, MatMulFloat16) {
 #ifdef USE_CUDA
   int min_cuda_architecture = 530;
@@ -387,6 +438,8 @@ TEST(MathOpTest, MatMulFloat16) {
 
 TEST(MathOpTest, MatMulDoubleType) {
   RunMatMulTest<double>(7);
+  RunMatMulTest<double>(9);
+  RunMatMulTest<double>(13);
 }
 
 TEST(MathOpTest, MatMulInt32Type) {
@@ -446,7 +499,129 @@ TEST(MathOpTest, MatMulZeroKInt32Type) {
   RunMatMulZeroKTest<int32_t>();
 }
 
-#if defined(USE_CUDA) || defined(USE_ROCM) || defined(USE_COREML) || defined(USE_XNNPACK)
+TEST(MathOpTest, MatMulZeroKDoubleType) {
+  RunMatMulZeroKTest<double>();
+}
+
+template <typename T>
+void RunMatMulZeroKBroadcastCpuTest(bool transpose_a_with_vector_b = false) {
+  const std::vector<int64_t> a_dims = transpose_a_with_vector_b ? std::vector<int64_t>{2, 0, 3}
+                                                                : std::vector<int64_t>{2, 1, 3, 0};
+  const std::vector<int64_t> b_dims = transpose_a_with_vector_b ? std::vector<int64_t>{0}
+                                                                : std::vector<int64_t>{1, 4, 0, 5};
+  const std::vector<int64_t> output_dims = transpose_a_with_vector_b ? std::vector<int64_t>{2, 3}
+                                                                     : std::vector<int64_t>{2, 4, 3, 5};
+  const size_t output_size = static_cast<size_t>(TensorShape(output_dims).Size());
+  const auto* domain = transpose_a_with_vector_b ? kMSDomain : kOnnxDomain;
+  const int opset = transpose_a_with_vector_b ? 1 : 13;
+  Model model("zero_k_cpu_broadcast", false, ModelMetaData(), PathString(),
+              IOnnxRuntimeOpSchemaRegistryList(), {{domain, opset}}, {},
+              DefaultLoggingManager().DefaultLogger());
+  ModelTestBuilder builder(model.MainGraph());
+  auto* a = builder.MakeInput<T>(a_dims, std::vector<T>{});
+  auto* b = builder.MakeInput<T>(b_dims, std::vector<T>{});
+  auto* y = builder.MakeOutput<T>(output_dims);
+  auto& node = builder.AddNode(transpose_a_with_vector_b ? "FusedMatMul" : "MatMul", {a, b}, {y}, domain);
+  if (transpose_a_with_vector_b) {
+    node.AddAttribute("transA", int64_t{1});
+  }
+  builder.SetGraphOutputs();
+  ASSERT_STATUS_OK(model.MainGraph().Resolve());
+  const std::string bytes = model.ToProto().SerializeAsString();
+  SessionOptions options;
+  options.intra_op_param.thread_pool_size = 1;
+  InferenceSession session(options, GetEnvironment());
+  ASSERT_STATUS_OK(session.RegisterExecutionProvider(DefaultCpuExecutionProvider()));
+  ASSERT_STATUS_OK(session.Load(bytes.data(), static_cast<int>(bytes.size())));
+  ASSERT_STATUS_OK(session.Initialize());
+  const auto allocator = TestCPUExecutionProvider()->CreatePreferredAllocators()[0];
+  OrtValue output;
+  CreateMLValue<T>(allocator, output_dims, std::vector<T>(output_size, T{-99}), &output);
+  std::vector<OrtValue> outputs{output};
+  for (int run = 0; run < 2; ++run) {
+    // Poison every batch so untouched memory cannot appear correctly zeroed.
+    std::fill_n(output.GetMutable<Tensor>()->MutableData<T>(), output_size, T{-99});
+    ASSERT_STATUS_OK(session.Run(RunOptions{}, builder.feeds_, builder.output_names_, &outputs));
+    const auto& tensor = outputs[0].Get<Tensor>();
+    ASSERT_EQ(tensor.Shape(), TensorShape(output_dims));
+    ASSERT_EQ(tensor.DataRaw(), output.Get<Tensor>().DataRaw());
+    for (T value : tensor.DataAsSpan<T>()) {
+      EXPECT_EQ(value, T{}) << "run=" << run;
+    }
+  }
+}
+
+TEST(MathOpTest, MatMulZeroKBroadcastCpuFloat) {
+  RunMatMulZeroKBroadcastCpuTest<float>();
+}
+
+TEST(MathOpTest, MatMulZeroKBroadcastCpuDouble) {
+  RunMatMulZeroKBroadcastCpuTest<double>();
+}
+
+#ifndef DISABLE_CONTRIB_OPS
+TEST(MathOpTest, FusedMatMulZeroKTransposeARightVectorCpuFloat) {
+  RunMatMulZeroKBroadcastCpuTest<float>(true);
+}
+
+TEST(MathOpTest, FusedMatMulZeroKTransposeARightVectorCpuDouble) {
+  RunMatMulZeroKBroadcastCpuTest<double>(true);
+}
+#endif
+
+TEST(MathOpTest, MatMulHelperZeroBatchBroadcast) {
+  const auto check = [](const TensorShape& a, const TensorShape& b, const TensorShape& expected) {
+    for (bool fill_offsets : {false, true}) {
+      MatMulComputeHelper helper;
+      ASSERT_STATUS_OK(helper.Compute(a, b, false, false, false, false, fill_offsets));
+      ASSERT_EQ(helper.OutputShape(), expected);
+      ASSERT_EQ(helper.OutputShape().Size(), 0);
+      if (!fill_offsets) {
+        helper.FillOffsets();
+      }
+      EXPECT_TRUE(helper.LeftOffsets().empty());
+      EXPECT_TRUE(helper.RightOffsets().empty());
+      EXPECT_TRUE(helper.OutputOffsets().empty());
+    }
+  };
+  ASSERT_NO_FATAL_FAILURE(check(TensorShape({1, 3, 0}), TensorShape({0, 0, 5}), TensorShape({0, 3, 5})));
+  ASSERT_NO_FATAL_FAILURE(check(TensorShape({1, 3, 4}), TensorShape({0, 4, 5}), TensorShape({0, 3, 5})));
+  ASSERT_NO_FATAL_FAILURE(check(TensorShape({2, 1, 3, 0}), TensorShape({1, 0, 0, 5}), TensorShape({2, 0, 3, 5})));
+  ASSERT_NO_FATAL_FAILURE(check(TensorShape({0, 1, 3, 0}), TensorShape({1, 2, 0, 5}), TensorShape({0, 2, 3, 5})));
+}
+
+TEST(MathOpTest, MatMulHelperRejectsIncompatibleZeroBatch) {
+  MatMulComputeHelper helper;
+  EXPECT_FALSE(helper.Compute(TensorShape({2, 3, 0}), TensorShape({0, 0, 5})).IsOK());
+  EXPECT_FALSE(helper.Compute(TensorShape({0, 1, 3, 0}), TensorShape({2, 2, 0, 5})).IsOK());
+}
+
+template <typename T>
+void RunMatMulZeroBatchCpuTest(std::initializer_list<int64_t> a_dims,
+                               std::initializer_list<int64_t> b_dims,
+                               std::initializer_list<int64_t> y_dims) {
+  OpTester test("MatMul", 13);
+  test.AddInput<T>("A", a_dims, std::vector<T>(static_cast<size_t>(TensorShape(a_dims).Size()), T{1}));
+  test.AddInput<T>("B", b_dims, std::vector<T>(static_cast<size_t>(TensorShape(b_dims).Size()), T{1}));
+  test.AddOutput<T>("Y", y_dims, std::vector<T>{});
+  test.ConfigEp(DefaultCpuExecutionProvider()).RunWithConfig();
+}
+
+TEST(MathOpTest, MatMulZeroBatchCpuFloat) {
+  RunMatMulZeroBatchCpuTest<float>({1, 3, 0}, {0, 0, 5}, {0, 3, 5});
+  RunMatMulZeroBatchCpuTest<float>({1, 3, 4}, {0, 4, 5}, {0, 3, 5});
+  RunMatMulZeroBatchCpuTest<float>({2, 1, 3, 0}, {1, 0, 0, 5}, {2, 0, 3, 5});
+  RunMatMulZeroBatchCpuTest<float>({0, 1, 3, 0}, {1, 2, 0, 5}, {0, 2, 3, 5});
+}
+
+TEST(MathOpTest, MatMulZeroBatchCpuDouble) {
+  RunMatMulZeroBatchCpuTest<double>({1, 3, 0}, {0, 0, 5}, {0, 3, 5});
+  RunMatMulZeroBatchCpuTest<double>({1, 3, 4}, {0, 4, 5}, {0, 3, 5});
+  RunMatMulZeroBatchCpuTest<double>({2, 1, 3, 0}, {1, 0, 0, 5}, {2, 0, 3, 5});
+  RunMatMulZeroBatchCpuTest<double>({0, 1, 3, 0}, {1, 2, 0, 5}, {0, 2, 3, 5});
+}
+
+#if defined(USE_CUDA) || defined(USE_COREML) || defined(USE_XNNPACK)
 TEST(MathOpTest, MatMul_Float16) {
 #ifdef USE_CUDA
   int min_cuda_architecture = 530;
@@ -483,7 +658,67 @@ TEST(MathOpTest, MatMul_Float16) {
 }
 #endif
 
-#if defined(USE_CUDA) || defined(USE_ROCM) || defined(USE_DNNL)
+#ifdef MLAS_F16VEC_INTRINSICS_SUPPORTED
+TEST(MathOpTest, MatMulFloat16SharedInitializerWithKernelOwnedPrepack) {
+  if (!MlasFp16AccelerationSupported()) {
+    GTEST_SKIP() << "Native CPU fp16 MatMul runtime support is unavailable.";
+  }
+
+  std::vector<MLFloat16> a = {
+      MLFloat16(1.0f), MLFloat16(2.0f), MLFloat16(3.0f), MLFloat16(4.0f),
+      MLFloat16(-1.0f), MLFloat16(-2.0f), MLFloat16(-3.0f), MLFloat16(-4.0f)};
+  std::vector<MLFloat16> b(12, MLFloat16(1.0f));
+  std::vector<MLFloat16> y = {
+      MLFloat16(10.0f), MLFloat16(10.0f), MLFloat16(10.0f),
+      MLFloat16(-10.0f), MLFloat16(-10.0f), MLFloat16(-10.0f)};
+
+  OpTester test("MatMul", 14);
+  test.AddInput<MLFloat16>("A", {2, 4}, a);
+  test.AddInput<MLFloat16>("B", {4, 3}, b, true);
+  test.AddOutput<MLFloat16>("Y", {2, 3}, y);
+
+  OrtValue b_initializer;
+  Tensor::InitOrtValue(DataTypeImpl::GetType<MLFloat16>(), TensorShape({4, 3}),
+                       b.data(), OrtMemoryInfo(CPU, OrtAllocatorType::OrtDeviceAllocator), b_initializer);
+
+  SessionOptions so;
+  ASSERT_EQ(so.AddInitializer("B", &b_initializer), Status::OK());
+
+  test.EnableSharingOfPrePackedWeightsAcrossSessions();
+
+  auto cpu_ep = []() -> std::vector<std::unique_ptr<IExecutionProvider>> {
+    std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+    execution_providers.push_back(DefaultCpuExecutionProvider());
+    return execution_providers;
+  };
+
+  size_t number_of_pre_packed_weights_counter_session_1 = 0;
+  size_t number_of_shared_pre_packed_weights_counter = 0;
+
+  test.Config(so)
+      .Config(run_with_tunable_op)
+      .ConfigEps(cpu_ep())
+      .RunWithConfig(&number_of_pre_packed_weights_counter_session_1, &number_of_shared_pre_packed_weights_counter);
+
+  if (number_of_pre_packed_weights_counter_session_1 == 0) {
+    GTEST_SKIP() << "Native CPU fp16 MatMul packed-B path is unavailable.";
+  }
+
+  ASSERT_EQ(test.GetNumPrePackedWeightsShared(), static_cast<size_t>(0));
+  ASSERT_EQ(number_of_shared_pre_packed_weights_counter, static_cast<size_t>(0));
+
+  size_t number_of_pre_packed_weights_counter_session_2 = 0;
+  test.Config(so)
+      .Config(run_with_tunable_op)
+      .ConfigEps(cpu_ep())
+      .RunWithConfig(&number_of_pre_packed_weights_counter_session_2, &number_of_shared_pre_packed_weights_counter);
+
+  ASSERT_EQ(number_of_pre_packed_weights_counter_session_2, number_of_pre_packed_weights_counter_session_1);
+  ASSERT_EQ(number_of_shared_pre_packed_weights_counter, static_cast<size_t>(0));
+}
+#endif
+
+#if defined(USE_CUDA) || defined(USE_DNNL)
 TEST(MathOpTest, MatMul_bfloat16) {
 #ifdef USE_CUDA
   int min_cuda_architecture = 530;
@@ -507,13 +742,6 @@ TEST(MathOpTest, MatMul_bfloat16) {
   test.Config(run_with_tunable_op);
 #ifdef USE_CUDA
   execution_providers.emplace_back(DefaultCudaExecutionProvider());
-#elif USE_ROCM
-  execution_providers.emplace_back(DefaultRocmExecutionProvider(/*test_tunable_op=*/true));
-  test.ConfigEps(std::move(execution_providers))
-      .RunWithConfig();
-
-  execution_providers.clear();
-  execution_providers.emplace_back(DefaultRocmExecutionProvider(/*test_tunable_op=*/false));
 #elif USE_DNNL
   execution_providers.emplace_back(DefaultDnnlExecutionProvider());
 #endif
@@ -598,6 +826,63 @@ TEST(MathOpTest, MatMulSharedPrepackedWeights) {
     ASSERT_EQ(number_of_pre_packed_weights_counter_session_2,
               static_cast<size_t>(number_of_shared_pre_packed_weights_counter));
   }
+}
+
+// Test MatMul with batch_size > 1 that exercises the Split-K path.
+// Split-K is triggered when dim_inner is large relative to dim_a_outer * dim_b_outer,
+// is_vec4 is true, and the GPU supports it. This test validates correctness when
+// batch_size > 1 with dimensions that would trigger Split-K on supported hardware.
+TEST(MathOpTest, MatMulBatchedSplitK) {
+  // Dimensions chosen so dim_inner is large (triggers Split-K) and vec4-compatible.
+  // batch=2, M=4, K=768, N=64
+  constexpr int64_t batch = 2;
+  constexpr int64_t M = 4;
+  constexpr int64_t K = 768;
+  constexpr int64_t N = 64;
+
+  std::vector<int64_t> A_shape = {batch, M, K};
+  std::vector<int64_t> B_shape = {batch, K, N};
+  std::vector<int64_t> Y_shape = {batch, M, N};
+
+  // Generate sequential data so the expected output is deterministic.
+  int64_t a_size = batch * M * K;
+  int64_t b_size = batch * K * N;
+  std::vector<float> A_data(a_size);
+  std::vector<float> B_data(b_size);
+
+  // Use small values to avoid fp32 overflow.
+  for (int64_t i = 0; i < a_size; ++i) {
+    A_data[i] = static_cast<float>((i % 11) - 5) * 0.01f;
+  }
+  for (int64_t i = 0; i < b_size; ++i) {
+    B_data[i] = static_cast<float>((i % 13) - 6) * 0.01f;
+  }
+
+  // Compute expected output on CPU.
+  std::vector<float> expected(batch * M * N, 0.0f);
+  for (int64_t b_idx = 0; b_idx < batch; ++b_idx) {
+    for (int64_t m = 0; m < M; ++m) {
+      for (int64_t n = 0; n < N; ++n) {
+        float sum = 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+          float a_val = A_data[b_idx * M * K + m * K + k];
+          float b_val = B_data[b_idx * K * N + k * N + n];
+          sum += a_val * b_val;
+        }
+        expected[b_idx * M * N + m * N + n] = sum;
+      }
+    }
+  }
+
+  OpTester test("MatMul", 13);
+  test.AddInput<float>("A", A_shape, A_data);
+  test.AddInput<float>("B", B_shape, B_data);
+  test.AddOutput<float>("Y", Y_shape, expected);
+
+  // Exclude providers that don't support this configuration.
+  test.ConfigExcludeEps({kTensorrtExecutionProvider, kOpenVINOExecutionProvider, kQnnExecutionProvider})
+      .Config(run_with_tunable_op)
+      .RunWithConfig();
 }
 
 #endif

@@ -8,6 +8,10 @@
 #include <iterator>
 #include <map>
 #include <unordered_set>
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
 
 #define ORT_API_MANUAL_INIT
 #include "core/session/onnxruntime_cxx_api.h"
@@ -18,6 +22,8 @@
 #include "core/providers/cann/cann_fwd.h"
 #include "core/providers/cann/cann_stream_handle.h"
 #include "core/providers/cann/npu_data_transfer.h"
+#include "core/providers/cann/cann_utils.h"
+#include "core/providers/cann/cann_graph.h"
 
 using onnxruntime::cann::BuildONNXModel;
 using onnxruntime::cann::CannModelPreparation;
@@ -1055,20 +1061,57 @@ Status CANNExecutionProvider::OnRunStart(const onnxruntime::RunOptions& /*run_op
 }
 
 static std::shared_ptr<KernelRegistry> s_kernel_registry;
+static bool s_owns_acl = false;
 
 void InitializeRegistry() {
-  CANN_CALL_THROW(aclInit(nullptr));
+  s_owns_acl = false;
+  s_owns_acl = CANN_CALL_THROW(aclInit(nullptr));
 
   s_kernel_registry = KernelRegistry::Create();
   ORT_THROW_IF_ERROR(cann::RegisterCANNKernels(*s_kernel_registry));
+
+  {
+    std::unique_lock<std::shared_mutex> lock(cann::g_ge_mutex);
+    cann::g_ge_shutdown = false;
+  }
 }
 
 void DeleteRegistry() {
   s_kernel_registry.reset();
+  std::exception_ptr ex_ptr_final;
 
-  ge::aclgrphBuildFinalize();
+  {
+    std::unique_lock<std::shared_mutex> lock(cann::g_ge_mutex);
+    cann::g_ge_shutdown = true;
 
-  CANN_CALL_THROW(aclFinalize());
+    if (cann::g_ge_state) {
+      try {
+        // Calls ge::aclgrphBuildFinalize
+        cann::g_ge_state->promise_final.set_value(true);
+        if (cann::g_ge_state->thread.joinable()) {
+          cann::g_ge_state->thread.join();
+        }
+
+        ex_ptr_final = cann::g_ge_state->ex_ptr_final;
+      } catch (...) {
+        ex_ptr_final = std::current_exception();
+      }
+
+      cann::g_ge_state.reset();
+    }
+  }
+
+  if (std::exchange(s_owns_acl, false)) {
+    if (ex_ptr_final) {
+      CANN_CALL(aclFinalize());
+    } else {
+      CANN_CALL_THROW(aclFinalize());
+    }
+  }
+
+  if (ex_ptr_final) {
+    std::rethrow_exception(ex_ptr_final);
+  }
 }
 
 std::shared_ptr<KernelRegistry> CANNExecutionProvider::GetKernelRegistry() const {
@@ -1266,17 +1309,16 @@ CANNExecutionProvider::GetCapability(const onnxruntime::GraphViewer& graph_viewe
   // the single operator operation mode of CANN
   if (info_.enable_cann_graph) {
     std::vector<NodeIndex>&& unsupported_nodes = SupportONNXModel(graph_viewer);
-
-    if (unsupported_nodes.empty()) {
-      auto sub_graph = GetSubGraph(graph_viewer.GetNodesInTopologicalOrder(), graph_viewer);
-      result.push_back(ComputeCapability::Create(std::move(sub_graph)));
-    } else {
+    if (info_.enable_cann_subgraph && !unsupported_nodes.empty()) {
       auto partitions = GetSubGraphPartition(graph_viewer.GetNodesInTopologicalOrder(), unsupported_nodes);
 
       for (const auto& partition : partitions) {
         auto sub_graph = GetSubGraph(partition, graph_viewer);
         result.push_back(ComputeCapability::Create(std::move(sub_graph)));
       }
+    } else {
+      auto sub_graph = GetSubGraph(graph_viewer.GetNodesInTopologicalOrder(), graph_viewer);
+      result.push_back(ComputeCapability::Create(std::move(sub_graph)));
     }
   } else {
     InlinedVector<NodeIndex> candidates;
@@ -1385,8 +1427,7 @@ Status CANNExecutionProvider::Compile(const std::vector<FusedNodeAndGraph>& fuse
       HashValue hash;
       cann::GenerateHashValue(input_shape, hash);
       std::string filename = cann_state->node_name + "_" + std::to_string(hash);
-      std::string filename_with_suffix = filename + ".om";
-
+      bool dynamic_shape = false;
       // TODO(FFFrog): Resource Management
       // It is very necessary to provide a new mechanism for memory reclamation to avoid inference failure caused by
       // device memory exhaustion
@@ -1395,8 +1436,8 @@ Status CANNExecutionProvider::Compile(const std::vector<FusedNodeAndGraph>& fuse
         modelID = modelIDs_[filename];
       } else {
         std::lock_guard<std::mutex> lock(g_mutex);
-
-        if (cann::FileExist(filename_with_suffix)) {
+        auto filename_with_suffix = cann::MatchFile(filename);
+        if (!filename_with_suffix.empty()) {
           CANN_RETURN_IF_ERROR(aclmdlLoadFromFile(filename_with_suffix.c_str(), &modelID));
         } else {
           ge::Graph graph{cann_state->node_name.c_str()};
@@ -1424,11 +1465,17 @@ Status CANNExecutionProvider::Compile(const std::vector<FusedNodeAndGraph>& fuse
         for (size_t i = 0; i < aclmdlGetNumOutputs(prepare.modelDesc_); i++) {
           aclmdlIODims dims;
           CANN_CALL_THROW(aclmdlGetOutputDims(prepare.modelDesc_, i, &dims));
-          std::vector<int64_t> vec{dims.dims, dims.dims + dims.dimCount};
-          auto output = ctx.GetOutput(i, vec);
-          CANN_MODEL_PREPARE_OUTPUTBUFFER(prepare,
-                                          const_cast<void*>(output.GetTensorRawData()),
-                                          aclmdlGetOutputSizeByIndex(prepare.modelDesc_, i));
+
+          if (cann::is_dynamic_shape(dims)) {
+            CANN_MODEL_PREPARE_OUTPUTBUFFER(prepare, nullptr, 0);
+            dynamic_shape = true;
+          } else {
+            std::vector<int64_t> vec{dims.dims, dims.dims + dims.dimCount};
+            auto output = ctx.GetOutput(i, vec);
+            CANN_MODEL_PREPARE_OUTPUTBUFFER(prepare,
+                                            const_cast<void*>(output.GetTensorRawData()),
+                                            aclmdlGetOutputSizeByIndex(prepare.modelDesc_, i));
+          }
         }
       }
       ORT_CATCH(const std::exception& e) {
@@ -1436,8 +1483,28 @@ Status CANNExecutionProvider::Compile(const std::vector<FusedNodeAndGraph>& fuse
       }
 
       aclrtStream stream = static_cast<aclrtStream>(ctx.GetGPUComputeStream());
-      CANN_RETURN_IF_ERROR(aclmdlExecuteAsync(modelID, prepare.inputSet_, prepare.outputSet_, stream));
-
+      if (dynamic_shape) {
+        aclrtSynchronizeStream(stream);
+        CANN_RETURN_IF_ERROR(aclmdlExecute(modelID, prepare.inputSet_, prepare.outputSet_));
+        for (size_t i = 0; i < aclmdlGetNumOutputs(prepare.modelDesc_); i++) {
+          std::vector<int64_t> shape;
+          aclTensorDesc* desc = aclmdlGetDatasetTensorDesc(prepare.outputSet_, i);
+          size_t num_dims = aclGetTensorDescNumDims(desc);
+          shape.reserve(num_dims);
+          for (size_t j = 0; j < num_dims; j++) {
+            int64_t dim;
+            CANN_RETURN_IF_ERROR(aclGetTensorDescDimV2(desc, j, &dim));
+            shape.push_back(dim);
+          }
+          aclDataBuffer* dataBuffer = aclmdlGetDatasetBuffer(prepare.outputSet_, i);
+          void* src_data = aclGetDataBufferAddr(dataBuffer);
+          void* dst_data = const_cast<void*>(ctx.GetOutput(i, shape).GetTensorRawData());
+          size_t count = aclGetTensorDescSize(desc);
+          CANN_CALL_THROW(aclrtMemcpyAsync(dst_data, count, src_data, count, ACL_MEMCPY_DEVICE_TO_DEVICE, stream));
+        }
+      } else {
+        CANN_RETURN_IF_ERROR(aclmdlExecuteAsync(modelID, prepare.inputSet_, prepare.outputSet_, stream));
+      }
       return Status::OK();
     };
 
@@ -1463,8 +1530,7 @@ AllocatorPtr CANNExecutionProvider::CreateCannAllocator(OrtDevice::DeviceId devi
                                               -1,
                                               -1,
                                               -1L)},
-      true,
-      false);
+      true);
 
   return CreateAllocator(default_memory_info);
 }

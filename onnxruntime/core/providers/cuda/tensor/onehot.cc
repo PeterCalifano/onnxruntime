@@ -3,17 +3,20 @@
 
 #include "core/providers/cuda/tensor/onehot.h"
 
+#include <algorithm>
+#include <limits>
+
 using namespace onnxruntime::common;
 
 namespace onnxruntime {
 namespace cuda {
 
 // T1: indices, T2: depth, T3: values
-#define REGISTER_TYPED_ONE_HOT_OP(in_type, out_type, depth_type)           \
-  ONNX_OPERATOR_TYPED_KERNEL_EX(                                           \
+#define REGISTER_TYPED_ONE_HOT_OP_V11_27(in_type, out_type, depth_type)    \
+  ONNX_OPERATOR_VERSIONED_TYPED_KERNEL_EX(                                 \
       OneHot,                                                              \
       kOnnxDomain,                                                         \
-      11,                                                                  \
+      11, 27,                                                              \
       in_type##_##out_type##_##depth_type,                                 \
       kCudaExecutionProvider,                                              \
       (*KernelDefBuilder::Create())                                        \
@@ -24,11 +27,34 @@ namespace cuda {
           .TypeConstraint("T3", DataTypeImpl::GetTensorType<out_type>()),  \
       OneHotOp<in_type, out_type, depth_type>);
 
-REGISTER_TYPED_ONE_HOT_OP(int64_t, int64_t, int64_t)
-REGISTER_TYPED_ONE_HOT_OP(int64_t, float, int64_t)
-REGISTER_TYPED_ONE_HOT_OP(int32_t, float, int32_t)
-REGISTER_TYPED_ONE_HOT_OP(int64_t, MLFloat16, int64_t)
-REGISTER_TYPED_ONE_HOT_OP(int32_t, MLFloat16, int32_t)
+#define REGISTER_TYPED_ONE_HOT_OP_V28(in_type, out_type, depth_type)       \
+  ONNX_OPERATOR_TYPED_KERNEL_EX(                                           \
+      OneHot,                                                              \
+      kOnnxDomain,                                                         \
+      28,                                                                  \
+      in_type##_##out_type##_##depth_type,                                 \
+      kCudaExecutionProvider,                                              \
+      (*KernelDefBuilder::Create())                                        \
+          .InputMemoryType(OrtMemTypeCPUInput, 1) /* Keep depth in CPU */  \
+          .InputMemoryType(OrtMemTypeCPUInput, 2) /* Keep values in CPU */ \
+          .TypeConstraint("T1", DataTypeImpl::GetTensorType<in_type>())    \
+          .TypeConstraint("T2", DataTypeImpl::GetTensorType<depth_type>()) \
+          .TypeConstraint("T3", DataTypeImpl::GetTensorType<out_type>()),  \
+      OneHotOp<in_type, out_type, depth_type>);
+
+REGISTER_TYPED_ONE_HOT_OP_V11_27(int64_t, int64_t, int64_t)
+REGISTER_TYPED_ONE_HOT_OP_V11_27(int64_t, float, int64_t)
+REGISTER_TYPED_ONE_HOT_OP_V11_27(int32_t, float, int32_t)
+REGISTER_TYPED_ONE_HOT_OP_V11_27(int64_t, MLFloat16, int64_t)
+REGISTER_TYPED_ONE_HOT_OP_V11_27(int32_t, MLFloat16, int32_t)
+
+REGISTER_TYPED_ONE_HOT_OP_V28(int64_t, int64_t, int64_t)
+REGISTER_TYPED_ONE_HOT_OP_V28(int64_t, float, int64_t)
+REGISTER_TYPED_ONE_HOT_OP_V28(int32_t, float, int32_t)
+REGISTER_TYPED_ONE_HOT_OP_V28(int64_t, MLFloat16, int64_t)
+REGISTER_TYPED_ONE_HOT_OP_V28(int32_t, MLFloat16, int32_t)
+REGISTER_TYPED_ONE_HOT_OP_V28(int64_t, BFloat16, int64_t)
+REGISTER_TYPED_ONE_HOT_OP_V28(int32_t, BFloat16, int32_t)
 
 template <typename in_type, typename out_type, typename depth_type>
 Status OneHotOp<in_type, out_type, depth_type>::ComputeInternal(OpKernelContext* ctx) const {
@@ -55,10 +81,18 @@ Status OneHotOp<in_type, out_type, depth_type>::ComputeInternal(OpKernelContext*
   // allocate output
   const auto* values_data = reinterpret_cast<const CudaT_Out*>(values->Data<out_type>());
   Tensor* output = ctx->Output(0, TensorShape(output_shape));
+  ORT_RETURN_IF_NOT(output, "OneHot: failed to allocate output tensor. Output shape may be too large.");
 
   // edge case where we have a dim with a value of 0
   if (output->Shape().Size() == 0)
     return Status::OK();
+
+  // Validate that suffix_dim_size fits in int32 range. fast_divmod requires int32 operands
+  // and fdm_suffix is constructed on every code path below.
+  constexpr int64_t kInt32Max = std::numeric_limits<int>::max();
+  ORT_RETURN_IF_NOT(suffix_dim_size <= kInt32Max,
+                    "OneHot: suffix dimension size (", suffix_dim_size,
+                    ") exceeds int32 range supported by the CUDA kernel.");
 
   const fast_divmod fdm_suffix(gsl::narrow_cast<int>(suffix_dim_size));
   const auto* indices_data = indices->Data<in_type>();
@@ -76,6 +110,10 @@ Status OneHotOp<in_type, out_type, depth_type>::ComputeInternal(OpKernelContext*
     return Status::OK();
   }
 
+  // depth * suffix is only needed for fdm_depth_suffix on the non-zero-off-value path.
+  ORT_RETURN_IF_NOT(depth_val <= kInt32Max / std::max(suffix_dim_size, int64_t{1}),
+                    "OneHot: depth (", depth_val, ") * suffix dimension size (", suffix_dim_size,
+                    ") exceeds int32 range supported by the CUDA kernel.");
   const fast_divmod fdm_depth_suffix(gsl::narrow_cast<int>(depth_val * suffix_dim_size));
   OneHotImpl(Stream(ctx),
              indices_data, fdm_depth_suffix, fdm_suffix, depth_val,

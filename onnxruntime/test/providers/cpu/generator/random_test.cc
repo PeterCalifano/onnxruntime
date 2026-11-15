@@ -3,6 +3,7 @@
 
 #include "gtest/gtest.h"
 #include "test/providers/provider_test_utils.h"
+#include "test/util/include/default_providers.h"
 
 #include <algorithm>
 #include <random>
@@ -10,8 +11,20 @@ using namespace ONNX_NAMESPACE;
 namespace onnxruntime {
 namespace test {
 
-TEST(Random, RandomNormal2DDouble) {
-  OpTester test("RandomNormal");
+// OpTester's default Run() pre-assigns every node to an EP and, when no EP has a matching kernel,
+// logs a warning and skips the model without failing. That would make a test for a kernel
+// registration vacuous, so run with an explicitly specified CPU EP instead: that path leaves node
+// assignment to the graph partitioner, so a missing registration surfaces as a session
+// initialization failure. It also pins execution to the CPU kernel, which is what the expected
+// outputs below were generated against.
+static void RunOnCpuEp(OpTester& test) {
+  std::vector<std::unique_ptr<IExecutionProvider>> execution_providers;
+  execution_providers.push_back(DefaultCpuExecutionProvider());
+  test.Run(OpTester::ExpectResult::kExpectSuccess, "", {}, nullptr, &execution_providers);
+}
+
+static void RunRandomNormal2DDouble(int opset_version) {
+  OpTester test("RandomNormal", opset_version);
 
   std::vector<int64_t> dims{20, 50};
 
@@ -34,14 +47,28 @@ TEST(Random, RandomNormal2DDouble) {
 
   test.AddOutput<double>("Y", dims, expected_output);
 
+  if (opset_version >= 22) {
+    RunOnCpuEp(test);
+    return;
+  }
+
   // The expected_output is generated using std lib, which is used by CPU kernel only.
   // So we need to exclude other EPs here. Ditto for other places.
   test.Run(OpTester::ExpectResult::kExpectSuccess, "",
-           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kRocmExecutionProvider});
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider});
 }
 
-void RunRandomNormalLike3DFloat(bool infer_dtype = false) {
-  OpTester test("RandomNormalLike");
+TEST(Random, RandomNormal2DDouble) {
+  RunRandomNormal2DDouble(7);
+}
+
+// The op was revised in opset 22 and needs a kernel registration of its own for that opset.
+TEST(Random, RandomNormal2DDoubleOpset22) {
+  RunRandomNormal2DDouble(22);
+}
+
+void RunRandomNormalLike3DFloat(bool infer_dtype = false, int opset_version = 7) {
+  OpTester test("RandomNormalLike", opset_version);
 
   std::vector<int64_t> dims{2, 2, 3};
 
@@ -72,9 +99,14 @@ void RunRandomNormalLike3DFloat(bool infer_dtype = false) {
 
   test.AddOutput<float>("Y", dims, expected_output);
 
+  if (opset_version >= 22) {
+    RunOnCpuEp(test);
+    return;
+  }
+
   // TensorRT does not support manual seed overrides and there will be result mismatch
   test.Run(OpTester::ExpectResult::kExpectSuccess, "",
-           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kRocmExecutionProvider, kTensorrtExecutionProvider});
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kTensorrtExecutionProvider});
 }
 
 TEST(Random, RandomNormalLike3DDouble) {
@@ -86,8 +118,12 @@ TEST(Random, RandomNormalLikeInferDType) {
   RunRandomNormalLike3DFloat(infer_dtype);
 }
 
-TEST(Random, RandomUniform1DFloat) {
-  OpTester test("RandomUniform");
+TEST(Random, RandomNormalLike3DFloatOpset22) {
+  RunRandomNormalLike3DFloat(false, 22);
+}
+
+static void RunRandomUniform1DFloat(int opset_version) {
+  OpTester test("RandomUniform", opset_version);
 
   std::vector<int64_t> dims{10};
 
@@ -110,13 +146,26 @@ TEST(Random, RandomUniform1DFloat) {
 
   test.AddOutput<float>("Y", dims, expected_output);
 
+  if (opset_version >= 22) {
+    RunOnCpuEp(test);
+    return;
+  }
+
   // TensorRT does not support manual seed overrides and there will be result mismatch
   test.Run(OpTester::ExpectResult::kExpectSuccess, "",
-           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kRocmExecutionProvider, kTensorrtExecutionProvider});
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kTensorrtExecutionProvider});
 }
 
-void RunRandomUniformLikeTest(bool infer_dtype = false) {
-  OpTester test("RandomUniformLike");
+TEST(Random, RandomUniform1DFloat) {
+  RunRandomUniform1DFloat(7);
+}
+
+TEST(Random, RandomUniform1DFloatOpset22) {
+  RunRandomUniform1DFloat(22);
+}
+
+void RunRandomUniformLikeTest(bool infer_dtype = false, int opset_version = 7) {
+  OpTester test("RandomUniformLike", opset_version);
 
   std::vector<int64_t> dims{2, 6};
 
@@ -144,9 +193,14 @@ void RunRandomUniformLikeTest(bool infer_dtype = false) {
 
   test.AddOutput<double>("Y", dims, expected_output);
 
+  if (opset_version >= 22) {
+    RunOnCpuEp(test);
+    return;
+  }
+
   // TensorRT does not support seed parameter and there will be result mismatch
   test.Run(OpTester::ExpectResult::kExpectSuccess, "",
-           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kRocmExecutionProvider, kTensorrtExecutionProvider});
+           {kCudaExecutionProvider, kCudaNHWCExecutionProvider, kTensorrtExecutionProvider});
 }
 
 TEST(Random, RandomUniformLike2DDouble) {
@@ -156,6 +210,10 @@ TEST(Random, RandomUniformLike2DDouble) {
 TEST(Random, RandomUniformLikeInferDType) {
   constexpr bool infer_dtype = true;
   RunRandomUniformLikeTest(infer_dtype);
+}
+
+TEST(Random, RandomUniformLike2DDoubleOpset22) {
+  RunRandomUniformLikeTest(false, 22);
 }
 
 TEST(Random, InvalidDType) {
@@ -236,8 +294,8 @@ test cases but they use a different RNG (Philox) and hence the test results diff
 of the op is same as tensorflow, for now I've just relied on the output generated by this code as ground truth
 for verification.
 */
-TEST(Random, MultinomialGoodCase) {
-  OpTester test("Multinomial");
+static void RunMultinomialGoodCase(int opset_version) {
+  OpTester test("Multinomial", opset_version);
 
   constexpr int64_t num_samples = 10;
   constexpr float seed = 1618.f;
@@ -263,7 +321,20 @@ TEST(Random, MultinomialGoodCase) {
 #endif
   test.AddOutput<int64_t>("Y", output_dims, expected_output);
 
+  if (opset_version >= 22) {
+    RunOnCpuEp(test);
+    return;
+  }
+
   test.Run();
+}
+
+TEST(Random, MultinomialGoodCase) {
+  RunMultinomialGoodCase(7);
+}
+
+TEST(Random, MultinomialGoodCaseOpset22) {
+  RunMultinomialGoodCase(22);
 }
 
 TEST(Random, MultinomialDefaultDType) {
@@ -333,11 +404,12 @@ TEST(Random, MultinomialInvalidDtype) {
   test.Run(OpTester::ExpectResult::kExpectFailure, "Output type must be int32 or int64");
 }
 
-#if defined(USE_CUDA) || defined(USE_ROCM)
+#if defined(USE_CUDA)
 // We cannot call CUDA lib from UT, so just do some simple verification on output tensor.
 void RunRandomNormalGpuTest(const std::vector<int64_t> dims, const float mean, const float scale, const float seed,
-                            TensorProto_DataType dtype, bool is_random_like, bool infer_dtype) {
-  OpTester test(is_random_like ? "RandomNormalLike" : "RandomNormal");
+                            TensorProto_DataType dtype, bool is_random_like, bool infer_dtype,
+                            int opset_version = 7) {
+  OpTester test(is_random_like ? "RandomNormalLike" : "RandomNormal", opset_version);
   test.AddAttribute("mean", mean);
   test.AddAttribute("scale", scale);
   test.AddAttribute("seed", seed);
@@ -365,6 +437,9 @@ void RunRandomNormalGpuTest(const std::vector<int64_t> dims, const float mean, c
       std::vector<MLFloat16> fp16_data(size);
       ConvertFloatToMLFloat16(float_data.data(), fp16_data.data(), static_cast<int>(size));
       test.AddInput("X", dims, fp16_data);
+    } else if (dtype == TensorProto_DataType::TensorProto_DataType_BFLOAT16) {
+      std::vector<BFloat16> bf16_data(size, BFloat16(0.f));
+      test.AddInput("X", dims, bf16_data);
     }
   }
 
@@ -382,6 +457,9 @@ void RunRandomNormalGpuTest(const std::vector<int64_t> dims, const float mean, c
     std::vector<MLFloat16> fp16_data(size);
     ConvertFloatToMLFloat16(float_data.data(), fp16_data.data(), static_cast<int>(size));
     test.AddOutput("Y", dims, fp16_data);
+  } else if (output_dtype == TensorProto_DataType::TensorProto_DataType_BFLOAT16) {
+    std::vector<BFloat16> bf16_data(size, BFloat16(0.f));
+    test.AddOutput("Y", dims, bf16_data);
   }
 
   auto output_verifier = [&](const std::vector<OrtValue>& fetches, const std::string& /*provider_type*/) {
@@ -403,6 +481,13 @@ void RunRandomNormalGpuTest(const std::vector<int64_t> dims, const float mean, c
         sum += value.ToFloat();
       }
       ASSERT_NEAR(sum / static_cast<float>(size), mean, 0.1f);
+    } else if (output_dtype == TensorProto_DataType::TensorProto_DataType_BFLOAT16) {
+      auto output_span = output_tensor.DataAsSpan<BFloat16>();
+      float sum = 0.f;
+      for (auto value : output_span) {
+        sum += value.ToFloat();
+      }
+      ASSERT_NEAR(sum / static_cast<float>(size), mean, 0.1f);
     }
   };
 
@@ -416,20 +501,24 @@ TEST(Random, RandomNormalGpu) {
   RunRandomNormalGpuTest(dims1, 1.f, 10.f, 123.f, TensorProto_DataType::TensorProto_DataType_FLOAT, false, false);
   RunRandomNormalGpuTest(dims1, -1.f, 8.f, 231.f, TensorProto_DataType::TensorProto_DataType_DOUBLE, false, false);
   RunRandomNormalGpuTest(dims1, 0.f, 16.f, 312.f, TensorProto_DataType::TensorProto_DataType_FLOAT16, false, false);
+  RunRandomNormalGpuTest(dims1, 0.5f, 12.f, 456.f, TensorProto_DataType::TensorProto_DataType_BFLOAT16, false, false, 22);
   RunRandomNormalGpuTest(dims1, 1.f, 10.f, 123.f, TensorProto_DataType::TensorProto_DataType_FLOAT, true, true);
   RunRandomNormalGpuTest(dims1, -1.f, 8.f, 231.f, TensorProto_DataType::TensorProto_DataType_DOUBLE, true, true);
   RunRandomNormalGpuTest(dims1, 0.f, 16.f, 312.f, TensorProto_DataType::TensorProto_DataType_FLOAT16, true, true);
+  RunRandomNormalGpuTest(dims1, 0.5f, 12.f, 456.f, TensorProto_DataType::TensorProto_DataType_BFLOAT16, true, true, 22);
   RunRandomNormalGpuTest(dims1, -1.f, 8.f, 231.f, TensorProto_DataType::TensorProto_DataType_DOUBLE, true, false);
   RunRandomNormalGpuTest(dims1, 0.f, 16.f, 312.f, TensorProto_DataType::TensorProto_DataType_FLOAT16, true, false);
   std::vector<int64_t> dims2{255, 255};
   RunRandomNormalGpuTest(dims2, 1.f, 10.f, 123.f, TensorProto_DataType::TensorProto_DataType_FLOAT, false, false);
   RunRandomNormalGpuTest(dims2, -1.f, 8.f, 231.f, TensorProto_DataType::TensorProto_DataType_DOUBLE, true, true);
   RunRandomNormalGpuTest(dims2, 0.f, 16.f, 312.f, TensorProto_DataType::TensorProto_DataType_FLOAT16, true, false);
+  RunRandomNormalGpuTest(dims2, 0.5f, 12.f, 456.f, TensorProto_DataType::TensorProto_DataType_BFLOAT16, false, false, 22);
 }
 
 void RunRandomUniformGpuTest(const std::vector<int64_t> dims, const float low, const float high, const float seed,
-                             TensorProto_DataType dtype, bool is_random_like, bool infer_dtype) {
-  OpTester test(is_random_like ? "RandomUniformLike" : "RandomUniform");
+                             TensorProto_DataType dtype, bool is_random_like, bool infer_dtype,
+                             int opset_version = 7) {
+  OpTester test(is_random_like ? "RandomUniformLike" : "RandomUniform", opset_version);
   test.AddAttribute("low", low);
   test.AddAttribute("high", high);
   test.AddAttribute("seed", seed);
@@ -457,6 +546,9 @@ void RunRandomUniformGpuTest(const std::vector<int64_t> dims, const float low, c
       std::vector<MLFloat16> fp16_data(size);
       ConvertFloatToMLFloat16(float_data.data(), fp16_data.data(), static_cast<int>(size));
       test.AddInput("X", dims, fp16_data);
+    } else if (dtype == TensorProto_DataType::TensorProto_DataType_BFLOAT16) {
+      std::vector<BFloat16> bf16_data(size, BFloat16(0.f));
+      test.AddInput("X", dims, bf16_data);
     }
   }
 
@@ -474,6 +566,9 @@ void RunRandomUniformGpuTest(const std::vector<int64_t> dims, const float low, c
     std::vector<MLFloat16> fp16_data(size);
     ConvertFloatToMLFloat16(float_data.data(), fp16_data.data(), static_cast<int>(size));
     test.AddOutput("Y", dims, fp16_data);
+  } else if (output_dtype == TensorProto_DataType::TensorProto_DataType_BFLOAT16) {
+    std::vector<BFloat16> bf16_data(size, BFloat16(0.f));
+    test.AddOutput("Y", dims, bf16_data);
   }
 
   auto output_verifier = [&](const std::vector<OrtValue>& fetches, const std::string& /*provider_type*/) {
@@ -507,6 +602,16 @@ void RunRandomUniformGpuTest(const std::vector<int64_t> dims, const float low, c
         sum += f;
       }
       ASSERT_NEAR(sum / static_cast<float>(size), (high + low) / 2.f, 0.1f);
+    } else if (output_dtype == TensorProto_DataType::TensorProto_DataType_BFLOAT16) {
+      auto output_span = output_tensor.DataAsSpan<BFloat16>();
+      float sum = 0.f;
+      for (auto value : output_span) {
+        float f = value.ToFloat();
+        ASSERT_GE(f, low);
+        ASSERT_LE(f, high);
+        sum += f;
+      }
+      ASSERT_NEAR(sum / static_cast<float>(size), (high + low) / 2.f, 0.1f);
     }
   };
 
@@ -520,15 +625,34 @@ TEST(Random, RandomUniformGpu) {
   RunRandomUniformGpuTest(dims1, 0.f, 10.f, 123.f, TensorProto_DataType::TensorProto_DataType_FLOAT, false, false);
   RunRandomUniformGpuTest(dims1, -10.f, 0.f, 231.f, TensorProto_DataType::TensorProto_DataType_DOUBLE, false, false);
   RunRandomUniformGpuTest(dims1, -5.f, 5.f, 312.f, TensorProto_DataType::TensorProto_DataType_FLOAT16, false, false);
+  RunRandomUniformGpuTest(dims1, 0.f, 8.f, 456.f, TensorProto_DataType::TensorProto_DataType_BFLOAT16, false, false, 22);
   RunRandomUniformGpuTest(dims1, 0.f, 10.f, 123.f, TensorProto_DataType::TensorProto_DataType_FLOAT, true, true);
   RunRandomUniformGpuTest(dims1, -10.f, 0.f, 231.f, TensorProto_DataType::TensorProto_DataType_DOUBLE, true, true);
   RunRandomUniformGpuTest(dims1, -5.f, 5.f, 312.f, TensorProto_DataType::TensorProto_DataType_FLOAT16, true, true);
+  RunRandomUniformGpuTest(dims1, 0.f, 8.f, 456.f, TensorProto_DataType::TensorProto_DataType_BFLOAT16, true, true, 22);
   RunRandomUniformGpuTest(dims1, -10.f, 0.f, 231.f, TensorProto_DataType::TensorProto_DataType_DOUBLE, true, false);
   RunRandomUniformGpuTest(dims1, -5.f, 5.f, 312.f, TensorProto_DataType::TensorProto_DataType_FLOAT16, true, false);
   std::vector<int64_t> dims2{255, 255};
   RunRandomUniformGpuTest(dims2, 0.f, 10.f, 123.f, TensorProto_DataType::TensorProto_DataType_FLOAT, false, false);
   RunRandomUniformGpuTest(dims2, -10.f, 0.f, 231.f, TensorProto_DataType::TensorProto_DataType_DOUBLE, true, true);
   RunRandomUniformGpuTest(dims2, -5.f, 5.f, 312.f, TensorProto_DataType::TensorProto_DataType_FLOAT16, true, false);
+  RunRandomUniformGpuTest(dims2, 0.f, 8.f, 456.f, TensorProto_DataType::TensorProto_DataType_BFLOAT16, false, false, 22);
+}
+
+// A zero-sized output is legal in ONNX. The CUDA kernel must not divide by the resulting zero grid size.
+TEST(Random, RandomEmptyOutputGpu) {
+  auto run_test = [](const char* op) {
+    OpTester test(op, 7);
+    test.AddAttribute("seed", 123.f);
+    test.AddAttribute<int64_t>("dtype", TensorProto_DataType::TensorProto_DataType_FLOAT);
+    std::vector<int64_t> dims{0, 4};
+    test.AddAttribute("shape", dims);
+    test.AddOutput<float>("Y", dims, {});
+    test.Run(OpTester::ExpectResult::kExpectSuccess, "", {kCpuExecutionProvider, kTensorrtExecutionProvider});
+  };
+
+  run_test("RandomNormal");
+  run_test("RandomUniform");
 }
 #endif
 

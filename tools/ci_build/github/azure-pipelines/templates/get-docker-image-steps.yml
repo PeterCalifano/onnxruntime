@@ -8,6 +8,9 @@ parameters:
 - name: DockerBuildArgs
   type: string
   default: ""
+- name: BaseImageFamily
+  type: string
+  default: ""
 - name: Repository
   type: string
 - name: UseImageCacheContainerRegistry
@@ -62,9 +65,12 @@ steps:
             --dockerfile "${{ parameters.Dockerfile }}" \
             --context "${{ parameters.Context }}" \
             --docker-build-args "${{ parameters.DockerBuildArgs }}" \
+            --base-image-family "${{ parameters.BaseImageFamily }}" \
             --container-registry onnxruntimebuildcache \
             --repository "${{ parameters.Repository }}"
         displayName: "Get ${{ parameters.Repository }} image for ${{ parameters.Dockerfile }}"
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
       ContainerRegistry: onnxruntimebuildcache
 - ${{ if eq(parameters.UseImageCacheContainerRegistry, false) }}:
   # the difference is no --container-registry
@@ -76,8 +82,11 @@ steps:
             --dockerfile "${{ parameters.Dockerfile }}" \
             --context "${{ parameters.Context }}" \
             --docker-build-args "${{ parameters.DockerBuildArgs }}" \
+            --base-image-family "${{ parameters.BaseImageFamily }}" \
             --repository "${{ parameters.Repository }}"
         displayName: "Get ${{ parameters.Repository }} image for ${{ parameters.Dockerfile }}"
+        env:
+          SYSTEM_ACCESSTOKEN: $(System.AccessToken)
       ContainerRegistry: onnxruntimebuildcache
 
 - script: |
@@ -86,4 +95,3 @@ steps:
     docker system df
     df -h
   displayName: Check Docker Images
-

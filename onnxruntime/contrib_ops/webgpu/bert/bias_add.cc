@@ -30,7 +30,7 @@ Status BiasAddProgram::GenerateShaderCode(ShaderHelper& shader) const {
                             << "  let value = " << input.GetByOffset("global_idx")
                             << "  + " << bias.GetByOffset("global_idx % uniforms.channels")
                             << "  + " << residual.GetByOffset("global_idx") << ";\n"
-                            << "  " + output.SetByOffset("global_idx", "value");
+                            << "  " << output.SetByOffset("global_idx", "value");
 
   return Status::OK();
 }
@@ -61,7 +61,7 @@ Status BiasAdd::ComputeInternal(onnxruntime::webgpu::ComputeContext& context) co
 
   BiasAddProgram program{};
   program
-      .AddInputs({{input, ProgramTensorMetadataDependency::None, components},
+      .AddInputs({{input, ProgramTensorMetadataDependency::Type, components},
                   {bias, ProgramTensorMetadataDependency::None, components},
                   {residual, ProgramTensorMetadataDependency::None, components}})
       .AddOutput({output, ProgramTensorMetadataDependency::None, components})
